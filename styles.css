@@ -1,0 +1,361 @@
+.vault-lock-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 100000;
+  background: var(--background-primary);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  -webkit-app-region: drag;
+}
+
+.vault-lock-box {
+  -webkit-app-region: no-drag;
+  width: min(440px, 90vw);
+  padding: 32px;
+  border-radius: 12px;
+  background: var(--background-secondary);
+  box-shadow: var(--shadow-l);
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  text-align: center;
+}
+
+.vault-lock-box h2 {
+  margin: 0;
+}
+
+.vault-lock-icon {
+  font-size: 40px;
+}
+
+.vault-lock-box input:not([type='checkbox']) {
+  width: 100%;
+}
+
+.vault-lock-error {
+  color: var(--text-error);
+  min-height: 1.2em;
+  margin: 0;
+}
+
+.vault-lock-info {
+  color: var(--text-muted);
+  min-height: 1.2em;
+  margin: 0;
+}
+
+.vault-lock-warning {
+  color: var(--text-warning);
+  font-size: var(--font-ui-small);
+  text-align: left;
+  margin: 0;
+}
+
+.vault-lock-buttons {
+  display: flex;
+  gap: 8px;
+  justify-content: center;
+  flex-wrap: wrap;
+}
+
+.vault-lock-modal input {
+  width: 100%;
+  margin-bottom: 8px;
+}
+
+.vault-lock-qr-wrap {
+  display: flex;
+  justify-content: center;
+  margin: 8px 0;
+}
+
+.vault-lock-qr {
+  image-rendering: pixelated;
+  max-width: 100%;
+  border-radius: 6px;
+}
+
+.vault-lock-secret {
+  display: block;
+  text-align: center;
+  font-size: 1.05em;
+  letter-spacing: 1px;
+  padding: 8px;
+  user-select: all;
+  word-break: break-all;
+}
+
+.vault-lock-codes {
+  user-select: all;
+  text-align: center;
+  font-size: 1.1em;
+}
+
+.vault-lock-modal a.mod-cta {
+  padding: 6px 12px;
+  border-radius: var(--button-radius);
+  background: var(--interactive-accent);
+  color: var(--text-on-accent);
+  text-decoration: none;
+}
+
+.vault-lock-log {
+  white-space: pre-wrap;
+  font-size: var(--font-ui-smaller);
+  max-height: 50vh;
+  overflow: auto;
+}
+
+.vault-lock-migrate {
+  z-index: 100001;
+}
+
+.vault-lock-progress {
+  position: relative;
+  width: 100%;
+  height: 6px;
+  border-radius: 3px;
+  background: var(--background-modifier-border);
+  overflow: hidden;
+}
+
+.vault-lock-progress-fill {
+  height: 100%;
+  width: 0;
+  border-radius: 3px;
+  background: var(--interactive-accent);
+  transition: width 0.25s ease;
+}
+
+.vault-lock-progress.is-indeterminate .vault-lock-progress-fill {
+  position: absolute;
+  width: 30%;
+  animation: vault-lock-slide 1.2s ease-in-out infinite;
+}
+
+@keyframes vault-lock-slide {
+  0% { left: -30%; }
+  100% { left: 100%; }
+}
+
+.vault-lock-choices {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.vault-lock-choices button {
+  width: 100%;
+}
+
+/* Settings page: a section per switch (Local encryption, Sync with GitHub, Close Obsidian…) */
+.vault-lock-section {
+  margin-top: 1.6em;
+}
+.vault-lock-section .setting-item-name {
+  font-size: var(--h3-size, 1.17em);
+}
+.vault-lock-collapsible .setting-item-info {
+  cursor: pointer;
+}
+.vault-lock-collapsible:not(.is-open) .setting-item-description {
+  color: var(--text-faint);
+}
+/* Devices connected to GitHub: one row per folder, one column for GitHub and one per device */
+.vault-lock-devtable-wrap {
+  overflow-x: auto;
+  margin: 0.4em 0 0.6em;
+}
+.vault-lock-devtable {
+  border-collapse: collapse;
+  font-size: var(--font-ui-small);
+}
+.vault-lock-devtable th,
+.vault-lock-devtable td {
+  padding: 0.25em 0.8em;
+  border-bottom: 1px solid var(--background-modifier-border);
+  text-align: center;
+  white-space: nowrap;
+}
+.vault-lock-devtable th {
+  font-weight: var(--font-semibold, 600);
+  color: var(--text-muted);
+}
+.vault-lock-devtable td.vault-lock-devtable-folder,
+.vault-lock-devtable th:first-child {
+  text-align: left;
+}
+.vault-lock-devtable td.vault-lock-devtable-cell {
+  cursor: pointer;
+  min-width: 3em;
+}
+.vault-lock-devtable td.vault-lock-devtable-cell:hover {
+  background: var(--background-modifier-hover);
+}
+.vault-lock-devtable td.vault-lock-devtable-cell.is-fixed {
+  cursor: default;
+  color: var(--text-faint);
+}
+/* Questions on Vault Lock's screen (device name, folders…) */
+/* asked from another window (the settings window): over that window only, without hiding it all */
+.vault-lock-ask-window {
+  background: var(--background-modifier-cover, rgba(0, 0, 0, 0.4));
+  -webkit-app-region: no-drag;
+}
+/* one row per folder: the box, the name and, on the right, what will happen to it */
+.vault-lock-checklist {
+  text-align: left;
+  max-height: 40vh;
+  overflow-y: auto;
+  border: 1px solid var(--background-modifier-border);
+  border-radius: 8px;
+  padding: 4px;
+}
+.vault-lock-check {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 6px 8px;
+  border-radius: 6px;
+  cursor: pointer;
+}
+.vault-lock-check:hover {
+  background: var(--background-modifier-hover);
+}
+.vault-lock-check input[type='checkbox'] {
+  margin: 0;
+  flex-shrink: 0;
+}
+.vault-lock-check-name {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.vault-lock-check-state {
+  flex-shrink: 0;
+  font-size: var(--font-ui-smaller, 0.8em);
+  color: var(--text-muted);
+}
+.vault-lock-check-state.is-off {
+  color: var(--text-warning, var(--text-muted));
+}
+.vault-lock-hint {
+  color: var(--text-muted);
+  font-size: var(--font-ui-small);
+}
+.vault-lock-ask textarea {
+  width: 100%;
+  max-width: 28em;
+}
+/* Parts of a section (Folders, Automatic encryption…) */
+.vault-lock-subhead {
+  margin: 1.1em 0 0.2em;
+  padding-left: 0.75em;
+  font-size: var(--font-ui-small);
+  font-weight: var(--font-semibold, 600);
+  color: var(--text-muted);
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+}
+/* Settings inside a section */
+.vault-lock-sub {
+  padding-left: 1.5em;
+  border-left: 2px solid var(--background-modifier-border);
+}
+.vault-lock-sub-note {
+  padding-left: 1.5em;
+}
+
+/* Delete the repository and the settings: password and step-by-step progress */
+.vault-lock-input {
+  width: 100%;
+  margin: 0.5em 0;
+}
+.vault-lock-steps {
+  list-style: none;
+  padding-left: 0;
+}
+.vault-lock-steps li {
+  margin: 0.35em 0;
+}
+.vault-lock-ok {
+  color: var(--text-success);
+}
+
+/* 🔒 button: closed (encrypted on this device) is shown with the accent colour */
+.side-dock-ribbon-action.vault-lock-closed,
+.vault-lock-closed {
+  color: var(--interactive-accent);
+}
+
+/* Encrypted note shown in the editor or in reading view: a locked card instead of the encrypted text */
+.vault-lock-card {
+  margin: 1.5em auto;
+  max-width: 520px;
+  padding: 20px 24px;
+  border-radius: 10px;
+  border: 1px solid var(--background-modifier-border);
+  background: var(--background-secondary);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  text-align: center;
+  user-select: none;
+  white-space: normal;
+  font-family: var(--font-interface);
+}
+
+.vault-lock-card-title {
+  font-weight: 600;
+  font-size: 1.1em;
+}
+
+.vault-lock-card-text {
+  color: var(--text-muted);
+  font-size: var(--font-ui-small);
+  margin: 0;
+}
+
+.vault-lock-card-buttons {
+  display: flex;
+  gap: 8px;
+  justify-content: center;
+  flex-wrap: wrap;
+}
+
+.vault-lock-card-buttons:empty {
+  display: none;
+}
+
+/* After unlocking: Obsidian reloading the decrypted notes (never blocks anything) */
+.vault-lock-loadbar {
+  position: fixed;
+  top: calc(var(--header-height, 40px) + 16px);
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: var(--layer-popover, 30);
+  width: min(360px, 90vw);
+  padding: 10px 14px;
+  border-radius: 10px;
+  background: var(--background-secondary);
+  border: 1px solid var(--background-modifier-border);
+  box-shadow: var(--shadow-s);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  font-size: var(--font-ui-small);
+  pointer-events: none;
+}
+
+.vault-lock-loadbar-count {
+  color: var(--text-muted);
+  font-size: var(--font-ui-smaller);
+}
+
+body.is-mobile .vault-lock-loadbar {
+  top: calc(env(safe-area-inset-top, 0px) + 64px);
+}

@@ -97,6 +97,18 @@ const MANIFEST_FILE = '.vaultlock-manifest'; // 2.0: encrypted file list (paths,
 const BLOB_DIR = 'f'; // 2.0: every file is stored on GitHub as f/<opaque name>
 const NAME_RE = /^f\/[0-9a-f]{40}$/;
 const REPO_FORMAT = 3; // format of the GitHub repository (Vault Lock 2.0)
+// 2.1: a copy of Obsidian's settings (the config folder, .obsidian) in the folder settings/ of the
+// repository, encrypted like the notes, uploaded and applied only when you ask (SPEC.md, section 8).
+const SETTINGS_DIR = 'settings';
+const SETTINGS_INDEX = SETTINGS_DIR + '/index'; // its encrypted file list
+const SETTINGS_NAME_RE = /^settings\/[0-9a-f]{40}$/;
+const SETTINGS_TAG = '/settings/'; // + path inside the config folder: the path a settings file is encrypted and named with
+const SETTINGS_INDEX_TAG = '/settings'; // the path of its file list (vault paths never start with '/', so they never meet)
+const SETTINGS_FORMAT = 1;
+const SETTINGS_MAX_FILE = 50 * 1024 * 1024; // larger files of the config folder are not copied
+const SETTINGS_KINDS = ['options', 'plugins', 'appearance', 'layout'];
+const SETTINGS_JUNK = new Set(['.ds_store', 'thumbs.db', 'desktop.ini']);
+const SETTINGS_MERGED = new Set(['community-plugins.json', 'appearance.json', 'app.json']); // merged with this device's own when applied
 const BACKUP_DIR = '.vaultlock-backup'; // this device only: latest encrypted copy of each note encrypted here
 // Startup cover: CSS snippet that Obsidian loads BEFORE plugins. It hides the window
 // until the plugin shows its screen (password), so the last note is never visible.
@@ -693,6 +705,87 @@ async function nameKeyOf(keys) {
 async function remoteNameOf(keys, rel) {
   const mac = new Uint8Array(await subtle.sign('HMAC', await nameKeyOf(keys), utf8(rel)));
   return BLOB_DIR + '/' + hex(mac.subarray(0, 20));
+}
+
+// ---- Copy of Obsidian's settings on GitHub (2.1) ----
+// A settings file is named like a note, with the path SETTINGS_TAG + its path inside the config folder.
+async function settingsNameOf(keys, rel) {
+  const mac = new Uint8Array(await subtle.sign('HMAC', await nameKeyOf(keys), utf8(SETTINGS_TAG + rel)));
+  return SETTINGS_DIR + '/' + hex(mac.subarray(0, 20));
+}
+
+// Which part of the settings a file of the config folder belongs to (null: never copied).
+//   options: the files directly in the folder (general settings, hotkeys, core plugins and their settings…)
+//            and other folders that plugins create there
+//   plugins: community plugins (plugins/<folder>/…) and the list of enabled ones
+//   appearance: appearance.json, themes and CSS snippets
+//   layout: the tabs, splits and sidebars (workspace.json, workspace-mobile.json)
+function settingsKindOf(rel) {
+  const segs = String(rel).split('/');
+  const last = segs[segs.length - 1].toLowerCase();
+  if (SETTINGS_JUNK.has(last) || rel.endsWith(TMP_EXT)) return null;
+  if (segs.some((s) => s === '.git' || s === 'node_modules')) return null;
+  if (segs.length === 1) {
+    if (rel === 'workspace.json' || rel === 'workspace-mobile.json') return 'layout';
+    if (rel === 'appearance.json') return 'appearance';
+    if (rel === 'community-plugins.json') return 'plugins';
+    return 'options';
+  }
+  if (segs[0] === 'plugins') return segs.length >= 3 ? 'plugins' : null;
+  if (segs[0] === 'themes' || segs[0] === 'snippets') return 'appearance';
+  return 'options';
+}
+
+// A path inside the config folder that can be written safely (it never leaves the folder).
+function safeSettingsPath(p) {
+  if (!p || typeof p !== 'string' || p.length > 500) return false;
+  if (p.startsWith('/') || p.includes('\\') || p.includes(':')) return false;
+  if (/[\u0000-\u001f\u007f]/.test(p)) return false;
+  return !p.split('/').some((s) => s === '' || s === '.' || s === '..');
+}
+
+// The settings file list: { v: 1, seq, t, dev, name, plat, f: { "settings/<name>": [path, sha, size] } }
+function parseSettingsIndex(j) {
+  if (!j || j.v !== SETTINGS_FORMAT || !Number.isSafeInteger(j.seq) || j.seq < 1 || !j.f || typeof j.f !== 'object' || Array.isArray(j.f)) {
+    throw new Error('invalid settings list');
+  }
+  const files = new Map();
+  for (const [n, e] of Object.entries(j.f)) {
+    if (!SETTINGS_NAME_RE.test(n) || !Array.isArray(e) || !safeSettingsPath(e[0]) || typeof e[1] !== 'string' || !/^[0-9a-f]{40}$/.test(e[1])) {
+      throw new Error('invalid settings list entry');
+    }
+    files.set(n, { p: e[0], s: e[1], n: typeof e[2] === 'number' && e[2] >= 0 ? e[2] : 0 });
+  }
+  return {
+    seq: j.seq,
+    t: typeof j.t === 'number' && j.t > 0 ? j.t : 0,
+    dev: typeof j.dev === 'string' ? j.dev : null,
+    name: typeof j.name === 'string' ? j.name.slice(0, DEVICE_NAME_MAX) : '',
+    plat: j.plat === 'mobile' ? 'mobile' : 'desktop',
+    files,
+  };
+}
+
+function settingsIndexText(ix) {
+  const f = {};
+  for (const n of [...ix.files.keys()].sort()) {
+    const e = ix.files.get(n);
+    f[n] = [e.p, e.s, e.n || 0];
+  }
+  return JSON.stringify({ v: SETTINGS_FORMAT, seq: ix.seq, t: ix.t, dev: ix.dev || null, name: ix.name || '', plat: ix.plat, f });
+}
+
+// Two JSON values compared without caring about the order of a list of names (enabled plugins, snippets).
+function settingsCanon(x) {
+  if (Array.isArray(x)) return x.every((v) => typeof v === 'string') ? JSON.stringify([...x].sort()) : '[' + x.map(settingsCanon).join(',') + ']';
+  if (x && typeof x === 'object') return '{' + Object.keys(x).sort().map((k) => JSON.stringify(k) + ':' + settingsCanon(x[k])).join(',') + '}';
+  return JSON.stringify(x);
+}
+
+// The plugin folder of a settings path ("plugins/<folder>/…"), or null.
+function settingsPluginDir(rel) {
+  const m = /^plugins\/([^/]+)\//.exec(rel);
+  return m ? m[1] : null;
 }
 
 // Padmé (Nikitin et al., "Reducing Metadata Leakage from Encrypted Files and Communication with PURBs",
@@ -1512,6 +1605,16 @@ function defaultSettings() {
     localBackup: true, // keep an encrypted copy of each note encrypted on this device (BACKUP_DIR)
     backupShas: {}, // path -> git sha of the copy in BACKUP_DIR (it is rewritten only when it changes)
     savedLayout: null, // window layout saved when locking (per device)
+    settingsSync: { // 2.1: copy of Obsidian's settings on GitHub (what this device uploads and applies)
+      kinds: { options: true, plugins: true, appearance: true, layout: false },
+      exclude: [], // paths inside the config folder that this device never uploads or applies
+      notify: true, // tell when GitHub has settings this device has not applied
+      seenSha: null, // the settings file list last uploaded or applied here
+      notified: null, // the one already announced
+      seq: 0, // highest version of the settings list seen here
+      lastUp: null,
+      lastDown: null,
+    },
     github: {
       enabled: false,
       owner: '',
@@ -1646,6 +1749,8 @@ class VaultLockPlugin extends Plugin {
     });
     this.addCommand({ id: 'clean-conflicts', name: 'Remove identical conflict copies', callback: () => this.cleanConflictCopies() });
     this.addCommand({ id: 'sync-now', name: 'Sync with GitHub now', callback: () => this.syncNowWithNotice() });
+    this.addCommand({ id: 'upload-settings', name: 'Upload Obsidian settings to GitHub', callback: () => this.uploadSettingsWithNotice() });
+    this.addCommand({ id: 'download-settings', name: 'Download Obsidian settings from GitHub (shows the changes first)', callback: () => this.downloadSettingsWithPreview() });
     this.addCommand({ id: 'measure-kdf', name: 'Measure the key derivation (Argon2id) on this device', callback: () => this.measureKdf() });
 
     // Encrypted notes: a locked card in the editor and in reading view, never editable.
@@ -1826,6 +1931,14 @@ class VaultLockPlugin extends Plugin {
     if (!Array.isArray(st.privateLocal)) st.privateLocal = [];
     // settings of earlier versions that no longer exist
     for (const k of ['localModel', 'mode', 'closeAction', 'privateOnDemand', 'pin', 'pinMinutes', 'pinOnStart', 'paused', 'syncOnIdle']) delete st[k];
+    {
+      const def = defaultSettings().settingsSync;
+      const so = Object.assign(def, d.settingsSync && typeof d.settingsSync === 'object' ? d.settingsSync : {});
+      so.kinds = Object.assign(defaultSettings().settingsSync.kinds, (d.settingsSync && d.settingsSync.kinds) || {});
+      if (!Array.isArray(so.exclude)) so.exclude = [];
+      so.seq = Number.isSafeInteger(so.seq) && so.seq > 0 ? so.seq : 0;
+      st.settingsSync = so;
+    }
     const sim = Number(st.syncIdleMinutes);
     st.syncIdleMinutes = sim > 0 ? Math.max(SYNC_IDLE_MIN, Math.round(sim)) : 0;
     const im = Number(st.inactivityMinutes);
@@ -4245,6 +4358,15 @@ class VaultLockPlugin extends Plugin {
     // the old names (and anything the list does not describe) go away
     for (const n of man ? man.files.keys() : []) if (!files.has(n)) batch.push({ path: n, mode: '100644', type: 'blob', sha: null });
     for (const t of st.tamper) if (!t.path && !files.has(t.name)) batch.push({ path: t.name, mode: '100644', type: 'blob', sha: null });
+    // the copy of Obsidian's settings (2.1), re-encrypted with the new key too
+    if (st.settingsIndexSha) {
+      try {
+        const se = await this.rekeySettings(R, st.baseTree, oldK, newK);
+        if (se) batch.push(se);
+      } catch (e) {
+        this.log(`password changed: the copy of Obsidian's settings on GitHub could not be re-encrypted (upload it again): ${e.message}`);
+      }
+    }
     if (st.hasInit) batch.push({ path: INIT_FILE, mode: '100644', type: 'blob', sha: null });
     await flush();
     const fin = await this.ghOk('GET', `${R}/git/trees/${cur}?recursive=1`);
@@ -5354,6 +5476,7 @@ class VaultLockPlugin extends Plugin {
     g.repoId = null;
     g.repoSeq = 0;
     g.manifestSha = null;
+    if (this.settings.settingsSync) this.settings.settingsSync.seq = 0; // the settings copy's version belongs to the repository too
   }
 
   // Reads the repository: branch, tree and file list. opts.keys: the key of the file list (default: the
@@ -5365,6 +5488,7 @@ class VaultLockPlugin extends Plugin {
     const st = {
       headSha, baseTree: null, hasInit: false, tree: new Map(), other: [], manifestSha: null, manifestBlob: null,
       manifest: null, remote: new Map(), idx: new Map(), rcfg: null, names: new Map(), ignored: [], tamper: [],
+      settingsIndexSha: null,
     };
     if (!headSha) return st;
     const commit = await this.ghOk('GET', `${R}/git/commits/${headSha}`);
@@ -5376,6 +5500,9 @@ class VaultLockPlugin extends Plugin {
       if (t.path === INIT_FILE) st.hasInit = true;
       else if (t.path === MANIFEST_FILE) st.manifestSha = t.sha;
       else if (NAME_RE.test(t.path)) st.tree.set(t.path, t.sha);
+      // the copy of Obsidian's settings (2.1) has a file list of its own: the sync leaves it as it is
+      else if (t.path === SETTINGS_INDEX) st.settingsIndexSha = t.sha;
+      else if (SETTINGS_NAME_RE.test(t.path)) continue;
       else st.other.push(t.path);
     }
     if (!st.manifestSha) {
@@ -6210,6 +6337,7 @@ class VaultLockPlugin extends Plugin {
       }
       // nothing left pending: until something changes, syncing again would find nothing to upload
       if (!pending.size && !damagedL.length) this.syncedSeq = seq0;
+      if (!this.quitting) this.checkSettingsNews(st.settingsIndexSha);
       return {
         uploaded: uploaded.length,
         downloaded,
@@ -7486,6 +7614,736 @@ class VaultLockPlugin extends Plugin {
     }
     return `Connected to ${info.full_name}${info.private ? ' (private)' : ' ⚠️ (PUBLIC)'}.`;
   }
+
+  // ------------------------------------------------ Obsidian settings between devices (2.1)
+  // A copy of the config folder (.obsidian) in the folder settings/ of the repository: every file is
+  // encrypted, padded and named like a note (with the path "/settings/<path inside the config folder>"),
+  // and an encrypted file list (settings/index) pins the exact copy of each one. It is uploaded and
+  // applied only when you ask; the vault sync leaves the folder alone. Format: SPEC.md, section 8.
+
+  configDir() {
+    return this.app.vault.configDir || '.obsidian';
+  }
+
+  isMobilePlatform() {
+    return Platform && typeof Platform.isMobile === 'boolean' ? Platform.isMobile : !!this.isMobileLike;
+  }
+
+  // The layout file of this kind of device: Obsidian keeps one for computers and one for phones and tablets.
+  layoutFile() {
+    return this.isMobilePlatform() ? 'workspace-mobile.json' : 'workspace.json';
+  }
+
+  // Never copied, in either direction: this plugin's folder (its code, and its settings with the token and
+  // the sync history, belong to each device) and its startup cover, which each device manages.
+  settingsNever(rel) {
+    if (String(rel).toLowerCase() === `snippets/${COVER_SNIPPET}.css`) return true;
+    const pd = settingsPluginDir(rel);
+    if (!pd) return false;
+    const own = [(this.manifest && this.manifest.id) || 'vault-lock-crypt'];
+    const cd = this.configDir();
+    const dir = this.manifest && this.manifest.dir;
+    if (dir && dir.startsWith(cd + '/plugins/')) own.push(dir.slice(cd.length + '/plugins/'.length).split('/')[0]);
+    return own.some((o) => o.toLowerCase() === pd.toLowerCase());
+  }
+
+  // Does this device copy this file (upload it, and apply it when downloading)?
+  settingsHandled(rel) {
+    const kind = settingsKindOf(rel);
+    if (!kind || this.settingsNever(rel)) return false;
+    const o = this.settings.settingsSync;
+    if (!o.kinds[kind]) return false;
+    if (kind === 'layout' && rel !== this.layoutFile()) return false;
+    return !VaultLockPlugin.inFolders(rel, o.exclude);
+  }
+
+  // Every file of the config folder, as paths inside it.
+  async listConfigFiles() {
+    const cd = this.configDir();
+    const out = [];
+    const skipDir = (name) => name === '.git' || name === 'node_modules';
+    if (this.fsx.isNode) {
+      const walk = async (rel) => {
+        let ents;
+        try {
+          ents = await fs.promises.readdir(this.fsx.abs(rel ? cd + '/' + rel : cd), { withFileTypes: true });
+        } catch (_) {
+          return;
+        }
+        for (const e of ents) {
+          const r = rel ? rel + '/' + e.name : e.name;
+          if (e.isDirectory()) { if (!skipDir(e.name)) await walk(r); } else if (e.isFile()) out.push(r);
+        }
+      };
+      await walk('');
+    } else {
+      const a = this.app.vault.adapter;
+      const pre = cd + '/';
+      const walk = async (dir) => {
+        let l;
+        try { l = await a.list(dir); } catch (_) { return; }
+        for (const f of l.files || []) {
+          const p = f.replace(/^\/+/, '');
+          if (p.startsWith(pre)) out.push(p.slice(pre.length));
+        }
+        for (const d of l.folders || []) {
+          const p = d.replace(/^\/+/, '');
+          if (p.startsWith(pre) && !skipDir(p.split('/').pop())) await walk(p);
+        }
+      };
+      await walk(cd);
+    }
+    return out.filter((r) => r && !r.endsWith(TMP_EXT));
+  }
+
+  // A settings file as it is uploaded: appearance.json without this device's startup cover.
+  settingsForUpload(rel, plain) {
+    if (rel !== 'appearance.json') return plain;
+    try {
+      const j = JSON.parse(fromUtf8(plain));
+      if (j && Array.isArray(j.enabledCssSnippets) && j.enabledCssSnippets.includes(COVER_SNIPPET)) {
+        j.enabledCssSnippets = j.enabledCssSnippets.filter((x) => x !== COVER_SNIPPET);
+        return utf8(JSON.stringify(j, null, 2));
+      }
+    } catch (_) { /* uploaded as it is */ }
+    return plain;
+  }
+
+  async settingsBlob(keys, rel, plain) {
+    return ghPad(await encryptBytes(keys, SETTINGS_TAG + rel, plain));
+  }
+
+  // A settings file from GitHub: it must be the copy the list pins, authenticate and belong to its path.
+  async openSettingsBlob(keys, rel, buf, sha) {
+    if ((await gitBlobSha(buf)) !== sha) throw new Error('not the copy the list pins (changed on GitHub)');
+    let parsed;
+    try { parsed = parseEncrypted(buf); } catch (_) { throw new Error('damaged'); }
+    if (keyIdOf(parsed) !== keys.id) throw new Error('encrypted with another key');
+    let plain;
+    try { plain = await decryptParsed(keys, parsed); } catch (_) { throw new Error('did not pass the security check (modified)'); }
+    if (!(await pathTagOk(keys, SETTINGS_TAG + rel, parsed, plain))) throw new Error('belongs to another file');
+    return plain;
+  }
+
+  // Decrypts and checks the settings file list: it must authenticate with the key and belong to its path,
+  // and every entry must be named after its path.
+  async openSettingsIndex(keys, buf) {
+    let parsed;
+    try { parsed = parseEncrypted(buf); } catch (_) { throw securityError('the list of Obsidian settings on GitHub is damaged'); }
+    if (keyIdOf(parsed) !== keys.id) {
+      const e = new Error(
+        'The Obsidian settings on GitHub are encrypted with another password (changed on another device?). ' +
+          'Upload them again from a device that has the current password.'
+      );
+      e.otherKey = true;
+      throw e;
+    }
+    let ix;
+    try {
+      const plain = await decryptParsed(keys, parsed);
+      if (!(await pathTagOk(keys, SETTINGS_INDEX_TAG, parsed, plain))) throw new Error('path');
+      ix = parseSettingsIndex(JSON.parse(fromUtf8(plain)));
+    } catch (_) {
+      throw securityError('the list of Obsidian settings on GitHub did not pass the security check (it was modified)');
+    }
+    for (const [n, e] of ix.files) {
+      if ((await settingsNameOf(keys, e.p)) !== n) throw securityError('the list of Obsidian settings on GitHub is inconsistent');
+    }
+    return ix;
+  }
+
+  // The settings folder in a commit's tree: { tree: name -> sha, indexSha, dirSha }.
+  async readSettingsFolder(R, rootTree) {
+    const out = { tree: new Map(), indexSha: null, dirSha: null };
+    if (!rootTree) return out;
+    const root = await this.ghOk('GET', `${R}/git/trees/${rootTree}`);
+    const d = (root.tree || []).find((t) => t.path === SETTINGS_DIR && t.type === 'tree');
+    if (!d) return out;
+    out.dirSha = d.sha;
+    const sub = await this.ghOk('GET', `${R}/git/trees/${d.sha}`);
+    if (sub.truncated) throw new Error('The settings folder on GitHub is too large to list.');
+    for (const t of sub.tree || []) {
+      if (t.type !== 'blob') continue;
+      const p = SETTINGS_DIR + '/' + t.path;
+      if (p === SETTINGS_INDEX) out.indexSha = t.sha;
+      else if (SETTINGS_NAME_RE.test(p)) out.tree.set(p, t.sha);
+    }
+    return out;
+  }
+
+  // The copy on GitHub: branch, settings folder and its (decrypted) file list. opts.create: initialize an
+  // empty repository; opts.allowStale: a list encrypted with another key is reported (staleKey), not thrown.
+  async readSettingsRemote(R, branch, keys, opts = {}) {
+    const headSha = opts.create ? await this.ensureBranch(R, branch) : await this.getHead(R, branch);
+    const rs = { headSha, baseTree: null, tree: new Map(), indexSha: null, dirSha: null, index: null, staleKey: false };
+    if (!headSha) return rs;
+    const commit = await this.ghOk('GET', `${R}/git/commits/${headSha}`);
+    rs.baseTree = commit.tree.sha;
+    Object.assign(rs, await this.readSettingsFolder(R, rs.baseTree));
+    if (!rs.indexSha) return rs;
+    try {
+      rs.index = await this.openSettingsIndex(keys, await this.downloadBlob(R, rs.indexSha));
+    } catch (e) {
+      if (!(e.otherKey && opts.allowStale)) throw e;
+      rs.staleKey = true;
+    }
+    return rs;
+  }
+
+  // Settings operations take the sync's turn: never at the same time as a sync with GitHub.
+  async withSyncLock(fn) {
+    for (let i = 0; this.syncing && i < 600; i++) await sleep(100);
+    if (this.syncing) throw new Error('A sync with GitHub is still running. Try again when it finishes.');
+    this.syncing = true;
+    try {
+      return await fn();
+    } finally {
+      this.syncing = false;
+    }
+  }
+
+  // Can the settings be uploaded or downloaded now? Says why not.
+  settingsReady() {
+    const g = this.settings.github;
+    if (!this.syncOn() || !(g.owner || '').trim() || !(g.repo || '').trim()) {
+      new Notice('Vault Lock: Obsidian\'s settings travel through your GitHub repository. Turn on and set up "Sync with GitHub" first.', 10000);
+      return false;
+    }
+    if (this.status === 'unlocked' && !this.keys) { this.needPassword(); return false; }
+    if (this.status !== 'unlocked' || !this.keys) { new Notice('Vault Lock: unlock the vault first.'); return false; }
+    if (!this.canSync()) {
+      new Notice('Vault Lock: the GitHub token is missing. Enter it in Settings → Vault Lock → Sync with GitHub.', 10000);
+      return false;
+    }
+    if (!SETTINGS_KINDS.some((k) => this.settings.settingsSync.kinds[k])) {
+      new Notice('Vault Lock: nothing is selected to copy (Settings → Vault Lock → Obsidian settings between devices).', 10000);
+      return false;
+    }
+    return true;
+  }
+
+  // Upload, step 1: reads the copy on GitHub and this device's settings, and compares them.
+  async prepareSettingsUpload(keys, say) {
+    const g = this.settings.github;
+    const R = this.repoPath();
+    const branch = (g.branch || 'main').trim();
+    say('connecting to GitHub…');
+    await this.checkRepoVisibility(R);
+    await nameKeyOf(keys); // derived now, while the key is surely in memory
+    const rs = await this.readSettingsRemote(R, branch, keys, { create: true, allowStale: true });
+    say('reading this device\'s settings…');
+    const cd = this.configDir();
+    const rels = (await this.listConfigFiles()).filter((r) => safeSettingsPath(r) && this.settingsHandled(r));
+    const local = new Map(); // name on GitHub -> { p, s, n, data }
+    const skipped = [];
+    await runPool(rels, IO_PARALLEL, async (rel) => {
+      try {
+        const st = await this.fsx.stat(cd + '/' + rel);
+        if (st && st.size > SETTINGS_MAX_FILE) {
+          skipped.push(`${rel} (larger than ${SETTINGS_MAX_FILE / 1048576} MB)`);
+          return;
+        }
+        const plain = this.settingsForUpload(rel, await this.fsx.read(cd + '/' + rel));
+        const data = await this.settingsBlob(keys, rel, plain);
+        local.set(await settingsNameOf(keys, rel), { p: rel, s: await gitBlobSha(data), n: plain.length, data });
+      } catch (e) {
+        skipped.push(`${rel} (${e.message})`);
+      }
+    });
+    // What this device does not copy (parts not selected here, paths left out) stays on GitHub as it is.
+    const files = new Map();
+    if (rs.index) {
+      for (const [n, e] of rs.index.files) {
+        if (!this.settingsHandled(e.p) && !this.settingsNever(e.p) && rs.tree.get(n) === e.s) files.set(n, { p: e.p, s: e.s, n: e.n });
+      }
+    }
+    for (const [n, x] of local) files.set(n, { p: x.p, s: x.s, n: x.n });
+    const prev = rs.index ? rs.index.files : new Map();
+    const changed = [];
+    for (const [n, x] of local) {
+      const e = prev.get(n);
+      if (e && e.s === x.s && rs.tree.get(n) === x.s) x.data = null; // GitHub already has exactly this copy
+      else changed.push(x.p);
+    }
+    const removed = [...prev].filter(([n]) => !files.has(n)).map(([, e]) => e.p);
+    const same = !!rs.index && !rs.staleKey && !changed.length && !removed.length;
+    return { R, branch, rs, local, files, changed, removed, skipped, same };
+  }
+
+  // Upload, step 2: the new settings folder (built apart, then put in place in one commit).
+  async commitSettingsUpload(plan, keys, say) {
+    const g = this.settings.github;
+    const ss = this.settings.settingsSync;
+    const { R, rs } = plan;
+    const me = this.myDevice();
+    const seq = Math.max(rs.index ? rs.index.seq : 0, ss.seq || 0) + 1;
+    const ix = {
+      seq,
+      t: Date.now(),
+      dev: g.deviceId || null,
+      name: (me && me.name) || this.defaultDeviceName() || '',
+      plat: this.isMobilePlatform() ? 'mobile' : 'desktop',
+      files: plan.files,
+    };
+    const ixData = ghPad(await encryptBytes(keys, SETTINGS_INDEX_TAG, utf8(settingsIndexText(ix))));
+    const ixSha = await gitBlobSha(ixData);
+    const list = [];
+    for (const [n, e] of plan.files) {
+      const x = plan.local.get(n);
+      list.push(x && x.data ? { name: n, sha: x.s, data: x.data } : { name: n, sha: e.s });
+    }
+    list.push({ name: SETTINGS_INDEX, sha: ixSha, data: ixData });
+    const sub = await this.buildSettingsTree(R, list, say);
+    say('creating commit…');
+    await this.commitSettingsFolder(R, plan.branch, sub, rs.indexSha);
+    ss.seenSha = ixSha;
+    ss.notified = ixSha;
+    ss.seq = seq;
+    ss.lastUp = new Date().toISOString();
+    await this.saveSettings();
+    this.log(`Obsidian settings uploaded: ${plan.files.size} file(s), ${plan.changed.length} new or changed, ${plan.removed.length} removed (version ${seq})`);
+    return { files: plan.files.size, changed: plan.changed.length, removed: plan.removed.length };
+  }
+
+  // Builds the settings folder on GitHub as a tree of its own: files GitHub already has are referenced
+  // by their sha, the others are sent (in batches; the large ones as blobs). Checks what GitHub stored.
+  async buildSettingsTree(R, list, say) {
+    let cur = null;
+    let batch = [];
+    let size = 0;
+    const flush = async () => {
+      if (!batch.length) return;
+      const r = await this.ghOk('POST', `${R}/git/trees`, cur ? { base_tree: cur, tree: batch } : { tree: batch });
+      cur = r.sha;
+      batch = [];
+      size = 0;
+    };
+    const total = list.filter((f) => f.data).length;
+    let done = 0;
+    for (const f of list) {
+      const path = f.name.slice(SETTINGS_DIR.length + 1);
+      let entry;
+      if (!f.data) {
+        entry = { path, mode: '100644', type: 'blob', sha: f.sha };
+      } else {
+        done++;
+        if (say) say(`uploading ${done}/${total}…`, done, total);
+        if (f.data.length > INLINE_MAX) {
+          const b = await this.ghOk('POST', `${R}/git/blobs`, { content: toB64(f.data), encoding: 'base64' });
+          entry = { path, mode: '100644', type: 'blob', sha: b.sha };
+        } else {
+          entry = { path, mode: '100644', type: 'blob', content: fromUtf8(f.data) }; // encrypted: plain ASCII
+          size += f.data.length;
+        }
+      }
+      batch.push(entry);
+      if (size >= BATCH_BYTES || batch.length >= BATCH_ENTRIES) await flush();
+    }
+    await flush();
+    const got = await this.ghOk('GET', `${R}/git/trees/${cur}`);
+    const m = new Map((got.tree || []).filter((t) => t.type === 'blob').map((t) => [SETTINGS_DIR + '/' + t.path, t.sha]));
+    if (m.size !== list.length || list.some((f) => m.get(f.name) !== f.sha)) {
+      throw new Error('GitHub stored the settings differently than expected. Nothing was changed: try again.');
+    }
+    return cur;
+  }
+
+  // Puts the settings folder in place on top of the branch head, as long as the settings there are still the
+  // ones read before (expectIndexSha). Notes synced meanwhile by another device are kept: it retries.
+  async commitSettingsFolder(R, branch, subSha, expectIndexSha) {
+    const bp = branch.split('/').map(encodeURIComponent).join('/');
+    for (let attempt = 0; ; attempt++) {
+      const head = await this.ensureBranch(R, branch);
+      const commit = await this.ghOk('GET', `${R}/git/commits/${head}`);
+      const now = await this.readSettingsFolder(R, commit.tree.sha);
+      if ((now.indexSha || null) !== (expectIndexSha || null)) {
+        throw new Error('The settings on GitHub changed in the meantime (uploaded from another device?). Nothing was uploaded: try again.');
+      }
+      const t = await this.ghOk('POST', `${R}/git/trees`, {
+        base_tree: commit.tree.sha,
+        tree: [{ path: SETTINGS_DIR, mode: '040000', type: 'tree', sha: subSha }],
+      });
+      const nc = await this.ghOk('POST', `${R}/git/commits`, { message: this.commitMessage(), tree: t.sha, parents: [head] });
+      const r = await this.gh('PATCH', `${R}/git/refs/heads/${bp}`, { sha: nc.sha, force: false });
+      if (r.status >= 200 && r.status < 300) return nc.sha;
+      if (attempt >= 2) throw new Error('Another device pushed changes at the same time. Nothing was uploaded: try again.');
+      await sleep(1500 * (attempt + 1));
+    }
+  }
+
+  // Download, step 1: reads the copy on GitHub and compares it with this device (nothing is written).
+  async prepareSettingsDownload(keys, say) {
+    const g = this.settings.github;
+    const R = this.repoPath();
+    const branch = (g.branch || 'main').trim();
+    say('connecting to GitHub…');
+    await this.checkRepoVisibility(R);
+    await nameKeyOf(keys);
+    const rs = await this.readSettingsRemote(R, branch, keys);
+    if (!rs.index) return { none: true, rs };
+    say('comparing with this device…');
+    const cd = this.configDir();
+    const win = this.fsx.isNode && typeof process !== 'undefined' && process.platform === 'win32';
+    const copyFiles = new Set();
+    const copyDirs = new Set();
+    for (const e of rs.index.files.values()) {
+      copyFiles.add(e.p);
+      const d = settingsPluginDir(e.p);
+      if (d) copyDirs.add(d);
+    }
+    const ctx = { copyFiles, copyDirs, skip: new Set(), plat: rs.index.plat };
+    const items = [];
+    const problems = [];
+    let unchanged = 0;
+    await runPool([...rs.index.files], IO_PARALLEL, async ([n, e]) => {
+      if (!this.settingsHandled(e.p)) return;
+      if (rs.tree.get(n) !== e.s) {
+        problems.push([e.p, rs.tree.has(n) ? 'replaced on GitHub' : 'missing on GitHub']);
+        return;
+      }
+      if (win && e.p.split('/').some((x) => /[<>"|?*]/.test(x) || /[. ]$/.test(x) || /^(con|prn|aux|nul|com[0-9]|lpt[0-9])(\..*)?$/i.test(x))) {
+        problems.push([e.p, 'name not valid on Windows']);
+        return;
+      }
+      try {
+        const lp = cd + '/' + e.p;
+        const local = (await this.fsx.exists(lp)) ? await this.fsx.read(lp) : null;
+        if (SETTINGS_MERGED.has(e.p)) {
+          const plain = await this.openSettingsBlob(keys, e.p, await this.downloadBlob(R, e.s), e.s);
+          if (this.mergeSettingsFile(e.p, plain, local, ctx).same) { unchanged++; return; }
+          items.push({ rel: e.p, name: n, sha: e.s, size: e.n, state: local ? 'changed' : 'new', plain });
+          return;
+        }
+        if (local && (await gitBlobSha(await this.settingsBlob(keys, e.p, local))) === e.s) { unchanged++; return; }
+        items.push({ rel: e.p, name: n, sha: e.s, size: e.n, state: local ? 'changed' : 'new' });
+      } catch (err) {
+        problems.push([e.p, err.message]);
+      }
+    });
+    items.sort((a, b) => a.rel.localeCompare(b.rel));
+    problems.sort((a, b) => a[0].localeCompare(b[0]));
+    // the plugins that change: name and version from the copy's manifest (small; kept for applying)
+    const pluginInfo = {};
+    await runPool(items.filter((it) => /^plugins\/[^/]+\/manifest\.json$/.test(it.rel)), 4, async (it) => {
+      try {
+        it.plain = await this.openSettingsBlob(keys, it.rel, await this.downloadBlob(R, it.sha), it.sha);
+        const m = JSON.parse(fromUtf8(it.plain));
+        let was = null;
+        try { if (await this.fsx.exists(cd + '/' + it.rel)) was = JSON.parse(fromUtf8(await this.fsx.read(cd + '/' + it.rel))).version || null; } catch (_) { was = null; }
+        pluginInfo[settingsPluginDir(it.rel)] = {
+          name: m && typeof m.name === 'string' ? m.name.slice(0, 100) : null,
+          version: m && typeof m.version === 'string' ? m.version.slice(0, 30) : null,
+          was: typeof was === 'string' ? was.slice(0, 30) : null,
+        };
+      } catch (_) { /* shown by its folder name; checked again when applying */ }
+    });
+    const ss = this.settings.settingsSync;
+    return { R, rs, items, problems, unchanged, ctx, pluginInfo, older: rs.index.seq < (ss.seq || 0) };
+  }
+
+  // A few files are merged with this device's own instead of replacing them. Returns { data, same }
+  // (same: this device already has that content).
+  mergeSettingsFile(rel, plain, local, ctx) {
+    let r;
+    try { r = JSON.parse(fromUtf8(plain)); } catch (_) { return { data: plain, same: !!local && bytesEqual(plain, local) }; }
+    let l = null;
+    try { l = local ? JSON.parse(fromUtf8(local)) : null; } catch (_) { l = null; }
+    let out = r;
+    if (rel === 'community-plugins.json') out = this.mergeEnabledPlugins(r, l, ctx);
+    else if (rel === 'appearance.json') out = this.mergeAppearance(r, l, ctx);
+    else if (rel === 'app.json') out = this.mergeAppJson(r, l, ctx);
+    return { data: utf8(JSON.stringify(out, null, 2)), same: l !== null && settingsCanon(out) === settingsCanon(l) };
+  }
+
+  // Turned-on community plugins: what the copy says for the plugins it carries and this device applies;
+  // this device's own choice for the rest (plugins the copy does not have, left out here or not chosen in
+  // the preview). Vault Lock always stays on.
+  mergeEnabledPlugins(r, l, ctx) {
+    if (!Array.isArray(r)) return r;
+    const own = (this.manifest && this.manifest.id) || 'vault-lock-crypt';
+    const fromCopy = (id) => id !== own && ctx.copyDirs.has(id) && !ctx.skip.has(id) && this.settingsHandled(`plugins/${id}/manifest.json`);
+    const out = [];
+    for (const id of r) if (typeof id === 'string' && fromCopy(id) && !out.includes(id)) out.push(id);
+    for (const id of Array.isArray(l) ? l : []) if (typeof id === 'string' && !fromCopy(id) && !out.includes(id)) out.push(id);
+    if (!out.includes(own)) out.push(own);
+    return out;
+  }
+
+  // Appearance: the copy's options; the snippets this device does not take from the copy (the copy does not
+  // have them, they are left out here, and Vault Lock's startup cover) keep their state here.
+  mergeAppearance(r, l, ctx) {
+    if (!r || typeof r !== 'object' || Array.isArray(r)) return r;
+    const out = Object.assign({}, r);
+    const rs = Array.isArray(r.enabledCssSnippets) ? r.enabledCssSnippets : [];
+    const ls = l && Array.isArray(l.enabledCssSnippets) ? l.enabledCssSnippets : [];
+    const fromCopy = (x) => typeof x === 'string' && x !== COVER_SNIPPET && ctx.copyFiles.has(`snippets/${x}.css`) && this.settingsHandled(`snippets/${x}.css`);
+    const list = [];
+    for (const x of rs) if (fromCopy(x) && !list.includes(x)) list.push(x);
+    for (const x of ls) if (typeof x === 'string' && !fromCopy(x) && !list.includes(x)) list.push(x);
+    if (list.length || Array.isArray(r.enabledCssSnippets) || (l && Array.isArray(l.enabledCssSnippets))) out.enabledCssSnippets = list;
+    return out;
+  }
+
+  // General options: the copy's, except the phone and tablet ones (toolbar, pull-down action…). Those only
+  // come from a copy uploaded by a phone or tablet to a phone or tablet; otherwise this device keeps its own.
+  mergeAppJson(r, l, ctx) {
+    if (!r || typeof r !== 'object' || Array.isArray(r)) return r;
+    if (ctx.plat === 'mobile' && this.isMobilePlatform()) return r;
+    const phone = (k) => /^mobile/.test(k);
+    const out = {};
+    for (const k of Object.keys(r)) if (!phone(k)) out[k] = r[k];
+    if (l && typeof l === 'object' && !Array.isArray(l)) for (const k of Object.keys(l)) if (phone(k)) out[k] = l[k];
+    return out;
+  }
+
+  // Download, step 2: downloads what you chose, checks every file (nothing is written if one fails),
+  // turns off the plugins that change and writes the files. Nothing is deleted on this device.
+  async applySettingsDownload(plan, chosen, keys, say) {
+    if (this.busy) throw new Error('Another operation is running. Try again in a moment.');
+    const cd = this.configDir();
+    const items = plan.items.filter((it) => chosen.has(it.rel));
+    const skip = new Set(); // plugins not chosen: they keep this device's choice in the list of turned-on plugins
+    for (const it of plan.items) {
+      const d = settingsPluginDir(it.rel);
+      if (d && !chosen.has(it.rel)) skip.add(d);
+    }
+    const ctx = { copyFiles: plan.ctx.copyFiles, copyDirs: plan.ctx.copyDirs, skip, plat: plan.ctx.plat };
+    const out = new Map();
+    const failed = [];
+    let dn = 0;
+    await runPool(items, 4, async (it) => {
+      try {
+        const plain = it.plain || (await this.openSettingsBlob(keys, it.rel, await this.downloadBlob(plan.R, it.sha), it.sha));
+        out.set(it.rel, plain);
+      } catch (e) {
+        failed.push(`${it.rel}: ${e.message}`);
+      }
+      dn++;
+      say(`downloading ${dn}/${items.length}…`, dn, items.length);
+    });
+    if (failed.length) {
+      throw new Error(`${failed.length} file(s) did not pass the security check, so nothing was applied: ${shortList(failed)}`);
+    }
+    for (const rel of [...out.keys()]) {
+      if (!SETTINGS_MERGED.has(rel)) continue;
+      let local = null;
+      try { if (await this.fsx.exists(cd + '/' + rel)) local = await this.fsx.read(cd + '/' + rel); } catch (_) { local = null; }
+      out.set(rel, this.mergeSettingsFile(rel, out.get(rel), local, ctx).data);
+    }
+    if (this.keys !== keys || this.status !== 'unlocked') throw new Error('The vault was locked in the meantime. Nothing was applied.');
+    // Plugins whose files change are turned off first, so they cannot save their old settings over the new ones.
+    const pl = this.app.plugins;
+    const idOfDir = new Map();
+    try {
+      for (const m of Object.values((pl && pl.manifests) || {})) {
+        if (m && m.id && typeof m.dir === 'string' && m.dir.startsWith(cd + '/plugins/')) idOfDir.set(m.dir.slice(cd.length + '/plugins/'.length).split('/')[0], m.id);
+      }
+    } catch (_) { /* by folder name */ }
+    const dirs = new Set([...out.keys()].map(settingsPluginDir).filter(Boolean));
+    for (const d of dirs) {
+      const id = idOfDir.get(d) || d;
+      try {
+        if (pl && pl.plugins && pl.plugins[id] && typeof pl.disablePlugin === 'function') await pl.disablePlugin(id);
+      } catch (e) {
+        this.log(`settings: could not turn off the plugin ${id} before updating it: ${e.message}`);
+      }
+    }
+    say('writing…');
+    const notWritten = [];
+    this.busy = true; // no inactivity lock while the files are written
+    try {
+      for (const [rel, data] of out) {
+        try { await this.fsx.write(cd + '/' + rel, data); } catch (e) { notWritten.push(`${rel}: ${e.message}`); }
+      }
+    } finally {
+      this.busy = false;
+    }
+    // The tab layout: also loaded now, so the layout Obsidian saves before reloading is already the new one.
+    const lf = this.layoutFile();
+    if (out.has(lf) && !notWritten.some((x) => x.startsWith(lf + ':'))) {
+      try {
+        const lay = JSON.parse(fromUtf8(out.get(lf)));
+        this.settings.savedLayout = null;
+        if (lay && typeof lay === 'object' && typeof this.app.workspace.changeLayout === 'function') await this.app.workspace.changeLayout(lay);
+      } catch (e) {
+        this.log('settings: the tab layout will load after reloading: ' + e.message);
+      }
+    }
+    const ss = this.settings.settingsSync;
+    ss.seenSha = plan.rs.indexSha;
+    ss.notified = plan.rs.indexSha;
+    ss.seq = Math.max(ss.seq || 0, plan.rs.index.seq);
+    ss.lastDown = new Date().toISOString();
+    await this.saveSettings();
+    this.log(
+      `Obsidian settings applied: ${out.size - notWritten.length} file(s) from "${plan.rs.index.name || '?'}" (version ${plan.rs.index.seq})` +
+        (notWritten.length ? `; NOT written: ${notWritten.join(', ')}` : '')
+    );
+    return { written: out.size - notWritten.length, notWritten, plugins: dirs.size };
+  }
+
+  // "Upload settings" (button and command).
+  async uploadSettingsWithNotice() {
+    if (!this.settingsReady()) return;
+    const ss = this.settings.settingsSync;
+    const keys = this.keys;
+    let n = new Notice('Obsidian settings: connecting to GitHub…', 0);
+    const say = (t) => n.setMessage('Obsidian settings: ' + t);
+    try {
+      const plan = await this.withSyncLock(() => this.prepareSettingsUpload(keys, say));
+      const skippedText = plan.skipped.length ? ` Not copied: ${shortList(plan.skipped, 3)}.` : '';
+      if (plan.same) {
+        ss.seenSha = plan.rs.indexSha;
+        ss.notified = plan.rs.indexSha;
+        await this.saveSettings();
+        n.setMessage('Obsidian settings: GitHub already has exactly these settings. Nothing to upload.' + skippedText);
+        setTimeout(() => n.hide(), 8000);
+        return;
+      }
+      const ix = plan.rs.index;
+      const unseen = ix && plan.rs.indexSha !== ss.seenSha && (!ix.dev || ix.dev !== this.settings.github.deviceId);
+      if (unseen || plan.rs.staleKey) {
+        n.hide();
+        const what = `${plan.changed.length} file(s) new or changed, ${plan.removed.length} removed`;
+        const ok = await this.confirmAsync(
+          'Replace the settings on GitHub?',
+          plan.rs.staleKey
+            ? `The Obsidian settings on GitHub are encrypted with an earlier password and can no longer be read. Uploading replaces them with this device's settings (${what}).`
+            : `GitHub has Obsidian settings uploaded from ${ix.name ? '"' + ix.name + '"' : 'another device'} on ${VaultLockPlugin.when(ix.t)} that this device has not applied. ` +
+                `Uploading replaces them with this device's settings (${what}). To bring that device's settings here instead, use "Download settings".`,
+          'Upload and replace',
+          'Cancel'
+        );
+        if (!ok) return;
+        n = new Notice('Obsidian settings: uploading…', 0);
+      }
+      const r = await this.withSyncLock(() => this.commitSettingsUpload(plan, keys, say));
+      n.setMessage(`Obsidian settings uploaded to GitHub: ${r.changed} file(s) new or changed, ${r.removed} removed (${r.files} in the copy).` + skippedText);
+      this.refreshSettingTab();
+    } catch (e) {
+      if (e.repoGone) { n.hide(); await this.onRepoGone(e.message); return; }
+      n.setMessage('Obsidian settings: ' + e.message);
+    }
+    setTimeout(() => n.hide(), 10000);
+  }
+
+  // "Download settings" (button, command and the link of the new-settings message): shows what would change.
+  async downloadSettingsWithPreview() {
+    if (!this.settingsReady()) return;
+    const ss = this.settings.settingsSync;
+    const keys = this.keys;
+    const n = new Notice('Obsidian settings: connecting to GitHub…', 0);
+    const say = (t) => n.setMessage('Obsidian settings: ' + t);
+    let plan;
+    try {
+      plan = await this.withSyncLock(() => this.prepareSettingsDownload(keys, say));
+    } catch (e) {
+      if (e.repoGone) { n.hide(); await this.onRepoGone(e.message); return; }
+      n.setMessage('Obsidian settings: ' + e.message);
+      setTimeout(() => n.hide(), 12000);
+      return;
+    }
+    if (plan.none) {
+      n.setMessage('Obsidian settings: there is no copy on GitHub yet. Upload one from the device whose settings you want ("Upload settings").');
+      setTimeout(() => n.hide(), 10000);
+      return;
+    }
+    const ix = plan.rs.index;
+    if (!plan.items.length && !plan.problems.length) {
+      ss.seenSha = plan.rs.indexSha;
+      ss.notified = plan.rs.indexSha;
+      ss.seq = Math.max(ss.seq || 0, ix.seq);
+      await this.saveSettings();
+      n.setMessage(`Obsidian settings: this device already has the settings on GitHub (uploaded from ${ix.name ? '"' + ix.name + '"' : 'a device'} on ${VaultLockPlugin.when(ix.t)}).`);
+      setTimeout(() => n.hide(), 8000);
+      return;
+    }
+    n.hide();
+    new SettingsPreviewModal(this.app, this, plan, (chosen, ui) => this.applySettingsChosen(plan, chosen, keys, ui)).open();
+  }
+
+  async applySettingsChosen(plan, chosen, keys, ui) {
+    try {
+      if (this.keys !== keys || this.status !== 'unlocked') throw new Error('The vault was locked in the meantime. Nothing was applied.');
+      const r = await this.withSyncLock(() => this.applySettingsDownload(plan, chosen, keys, (t) => ui.progress(t)));
+      ui.finished(r);
+      if (!r.notWritten.length) setTimeout(() => this.reloadObsidian(), 2000);
+    } catch (e) {
+      ui.failed(e.message);
+    }
+  }
+
+  // After a sync: GitHub has settings (another device uploaded them) that this device has not applied.
+  checkSettingsNews(sha) {
+    try {
+      const ss = this.settings.settingsSync;
+      if (!sha || !ss.notify || sha === ss.seenSha || sha === ss.notified) return;
+      ss.notified = sha;
+      this.saveSettings();
+      const text = 'Vault Lock: GitHub has Obsidian settings (plugins, themes, options…) that this device has not applied. ';
+      let msg = text + 'To see them: Settings → Vault Lock → Obsidian settings between devices → Download.';
+      if (typeof createFragment === 'function') {
+        msg = createFragment((f) => {
+          f.appendText(text);
+          const a = f.createEl('a', { text: 'See what would change', href: '#' });
+          a.addEventListener('click', (ev) => { ev.preventDefault(); this.downloadSettingsWithPreview(); });
+        });
+      }
+      new Notice(msg, 20000);
+    } catch (_) { /* ignore */ }
+  }
+
+  // Password changed: the settings copy, re-encrypted with the new key. Returns the tree entry of the new
+  // settings folder (or null if there is none).
+  async rekeySettings(R, rootTree, oldK, newK) {
+    const sf = await this.readSettingsFolder(R, rootTree);
+    if (!sf.indexSha) return null;
+    const ix = await this.openSettingsIndex(oldK, await this.downloadBlob(R, sf.indexSha));
+    const files = new Map();
+    const list = [];
+    for (const [n, e] of ix.files) {
+      if (sf.tree.get(n) !== e.s) continue; // not on GitHub as the list says: left out
+      const plain = await this.openSettingsBlob(oldK, e.p, await this.downloadBlob(R, e.s), e.s);
+      const data = await this.settingsBlob(newK, e.p, plain);
+      const nn = await settingsNameOf(newK, e.p);
+      const s = await gitBlobSha(data);
+      files.set(nn, { p: e.p, s, n: e.n });
+      list.push({ name: nn, sha: s, data });
+    }
+    const seq = ix.seq + 1;
+    const ixData = ghPad(await encryptBytes(newK, SETTINGS_INDEX_TAG, utf8(settingsIndexText({ ...ix, seq, files }))));
+    const ixSha = await gitBlobSha(ixData);
+    list.push({ name: SETTINGS_INDEX, sha: ixSha, data: ixData });
+    const sub = await this.buildSettingsTree(R, list);
+    const ss = this.settings.settingsSync;
+    if (ss.seenSha === sf.indexSha) ss.seenSha = ixSha;
+    if (ss.notified === sf.indexSha) ss.notified = ixSha;
+    ss.seq = Math.max(ss.seq || 0, seq);
+    this.log(`password changed: the copy of Obsidian's settings on GitHub was re-encrypted (${files.size} file(s))`);
+    return { path: SETTINGS_DIR, mode: '040000', type: 'tree', sha: sub };
+  }
+
+  confirmAsync(title, text, okText, cancelText) {
+    return new Promise((resolve) => {
+      let ok = false;
+      const m = new ConfirmModal(this.app, title, text, () => { ok = true; resolve(true); }, okText, cancelText);
+      const close = m.onClose.bind(m);
+      m.onClose = () => { close(); setTimeout(() => { if (!ok) resolve(false); }, 0); };
+      m.open();
+    });
+  }
+
+  reloadObsidian() {
+    try {
+      const c = this.app.commands;
+      if (c && typeof c.executeCommandById === 'function' && c.executeCommandById('app:reload')) return;
+    } catch (_) { /* below */ }
+    try { window.location.reload(); } catch (_) { /* ignore */ }
+  }
+
+  static when(t) {
+    try { return new Date(t).toLocaleString([], { dateStyle: 'medium', timeStyle: 'short' }); } catch (_) { return '?'; }
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -7653,6 +8511,206 @@ class ConfirmModal extends Modal {
   }
 }
 
+// Names shown for the files directly inside the config folder.
+const SETTINGS_LABELS = {
+  'app.json': 'General options (editor, files and links…)',
+  'appearance.json': 'Appearance options',
+  'hotkeys.json': 'Hotkeys',
+  'core-plugins.json': 'Core plugins turned on',
+  'core-plugins-migration.json': 'Core plugins (older list)',
+  'community-plugins.json': 'Community plugins turned on',
+  'graph.json': 'Graph view',
+  'bookmarks.json': 'Bookmarks',
+  'types.json': 'Property types',
+  'workspaces.json': 'Saved workspaces',
+  'daily-notes.json': 'Daily notes',
+  'templates.json': 'Templates',
+  'page-preview.json': 'Page preview',
+  'command-palette.json': 'Command palette',
+  'canvas.json': 'Canvas',
+  'backlink.json': 'Backlinks',
+  'zk-prefixer.json': 'Unique note creator',
+  'note-composer.json': 'Note composer',
+  'switcher.json': 'Quick switcher',
+  'webviewer.json': 'Web viewer',
+  'workspace.json': 'Tab layout (computers)',
+  'workspace-mobile.json': 'Tab layout (phones and tablets)',
+};
+
+// What the preview lets you choose: a whole plugin, a theme, a snippet, a settings file…
+function settingsUnitOf(rel) {
+  const segs = rel.split('/');
+  if (segs[0] === 'plugins' && segs.length >= 3) return { key: 'plugin:' + segs[1], group: 'plugins', dir: segs[1], label: segs[1] };
+  if (segs[0] === 'themes' && segs.length >= 2) return { key: 'theme:' + segs[1], group: 'appearance', label: 'Theme: ' + segs[1].replace(/\.css$/i, '') };
+  if (segs[0] === 'snippets' && segs.length >= 2) return { key: 'file:' + rel, group: 'appearance', label: 'CSS snippet: ' + segs.slice(1).join('/') };
+  if (segs.length > 1) return { key: 'dir:' + segs[0], group: 'options', label: 'Folder ' + segs[0] };
+  return { key: 'file:' + rel, group: settingsKindOf(rel) || 'options', label: SETTINGS_LABELS[rel] || rel };
+}
+
+function sizeText(n) {
+  if (n >= 1048576) return (n / 1048576).toFixed(1) + ' MB';
+  if (n >= 1024) return Math.round(n / 1024) + ' KB';
+  return n + ' bytes';
+}
+
+// "Download settings": what would change on this device, to choose before applying.
+class SettingsPreviewModal extends Modal {
+  constructor(app, plugin, plan, onApply) {
+    super(app);
+    this.plugin = plugin;
+    this.plan = plan;
+    this.onApply = onApply;
+    this.working = false;
+  }
+
+  onOpen() {
+    const { contentEl } = this;
+    const p = this.plugin;
+    const plan = this.plan;
+    const ix = plan.rs.index;
+    contentEl.addClass('vault-lock-settings-preview');
+    contentEl.createEl('h3', { text: 'Obsidian settings from GitHub' });
+    contentEl.createEl('p', {
+      text: `Uploaded from ${ix.name ? '"' + ix.name + '"' : 'a device'} (${ix.plat === 'mobile' ? 'phone or tablet' : 'computer'}) on ${VaultLockPlugin.when(ix.t)}. ` +
+        (plan.items.length ? 'Choose what to apply on this device:' : 'Nothing to apply.'),
+    });
+    if (plan.older) {
+      contentEl.createEl('p', {
+        cls: 'vault-lock-warning',
+        text: '⚠️ This copy is older than one this device has already seen: someone may have taken the repository back to an earlier state. Apply it only if that was you.',
+      });
+    }
+    if (plan.problems.length) {
+      contentEl.createEl('p', {
+        cls: 'vault-lock-warning',
+        text: `⚠️ Left out, they did not pass the checks: ${plan.problems.map(([f, w]) => `${f} (${w})`).join(', ')}.`,
+      });
+    }
+
+    // installed plugins: folder -> name
+    const names = new Map();
+    try {
+      const cd = p.configDir();
+      for (const m of Object.values((p.app.plugins && p.app.plugins.manifests) || {})) {
+        if (m && typeof m.dir === 'string' && m.dir.startsWith(cd + '/plugins/')) names.set(m.dir.slice(cd.length + '/plugins/'.length).split('/')[0], m.name || m.id);
+      }
+    } catch (_) { /* folder names */ }
+    const units = new Map();
+    for (const it of plan.items) {
+      const u = settingsUnitOf(it.rel);
+      let x = units.get(u.key);
+      if (!x) {
+        const info = (u.dir && plan.pluginInfo && plan.pluginInfo[u.dir]) || {};
+        x = {
+          key: u.key,
+          group: u.group,
+          label: u.dir ? info.name || names.get(u.dir) || u.dir : u.label,
+          rels: [],
+          size: 0,
+          isNew: u.dir ? !names.has(u.dir) : true,
+          version: info.version && info.was && info.version !== info.was ? `${info.was} → ${info.version}` : info.version && !names.has(u.dir) ? info.version : '',
+        };
+        units.set(u.key, x);
+      }
+      x.rels.push(it.rel);
+      x.size += it.size || 0;
+      if (!u.dir && it.state !== 'new') x.isNew = false;
+    }
+    this.units = units;
+    this.chosen = new Set(units.keys());
+    this.boxes = [];
+    const groups = [
+      ['options', 'Obsidian options'],
+      ['plugins', 'Community plugins'],
+      ['appearance', 'Themes and CSS snippets'],
+      ['layout', 'Tab layout'],
+    ];
+    const list = contentEl.createDiv({ cls: 'vault-lock-settings-list' });
+    for (const [g, title] of groups) {
+      const us = [...units.values()].filter((u) => u.group === g).sort((a, b) => a.label.localeCompare(b.label));
+      if (!us.length) continue;
+      list.createEl('h4', { text: title });
+      for (const u of us) {
+        const row = list.createEl('label', { cls: 'vault-lock-settings-row' });
+        const cb = row.createEl('input', { type: 'checkbox' });
+        cb.checked = true;
+        cb.addEventListener('change', () => {
+          if (cb.checked) this.chosen.add(u.key);
+          else this.chosen.delete(u.key);
+          this.applyBtn.disabled = this.working || !this.chosen.size;
+        });
+        this.boxes.push(cb);
+        row.createSpan({ cls: 'vault-lock-settings-name', text: u.label });
+        row.createSpan({
+          cls: 'vault-lock-settings-tag',
+          text: [u.isNew ? 'new' : 'changed', u.version || null, u.size >= 1024 ? sizeText(u.size) : null].filter(Boolean).join(' · '),
+        });
+      }
+    }
+    contentEl.createEl('p', {
+      cls: 'setting-item-description',
+      text: 'Nothing is deleted on this device. The plugins that change are turned off first, then Obsidian reloads to load the new settings.' +
+        (p.coverWanted() ? ' After reloading, Vault Lock asks for your password as usual.' : ''),
+    });
+    this.statusEl = contentEl.createEl('p', { cls: 'vault-lock-info' });
+    const btns = contentEl.createDiv({ cls: 'vault-lock-buttons' });
+    this.applyBtn = btns.createEl('button', { cls: 'mod-cta', text: 'Apply and reload' });
+    this.cancelBtn = btns.createEl('button', { text: 'Cancel' });
+    this.applyBtn.disabled = !units.size;
+    this.cancelBtn.addEventListener('click', () => this.close());
+    this.applyBtn.addEventListener('click', async () => {
+      if (this.working || !this.chosen.size) return;
+      const rels = new Set();
+      for (const k of this.chosen) for (const r of this.units.get(k).rels) rels.add(r);
+      this.working = true;
+      this.applyBtn.disabled = true;
+      this.cancelBtn.disabled = true;
+      for (const b of this.boxes) b.disabled = true;
+      this.progress('starting…');
+      await this.onApply(rels, this);
+    });
+  }
+
+  progress(t) {
+    if (this.statusEl) this.statusEl.setText('⏳ ' + t.charAt(0).toUpperCase() + t.slice(1));
+  }
+
+  finished(r) {
+    this.working = false;
+    if (!this.statusEl) return;
+    if (!r.notWritten.length) {
+      this.statusEl.setText(`✅ Applied: ${r.written} file(s). Reloading Obsidian…`);
+      return;
+    }
+    this.statusEl.removeClass('vault-lock-info');
+    this.statusEl.addClass('vault-lock-error');
+    this.statusEl.setText(`⚠️ ${r.written} file(s) applied, ${r.notWritten.length} could not be written: ${shortList(r.notWritten, 3)}. Reload Obsidian to load what was applied.`);
+    this.cancelBtn.disabled = false;
+    this.cancelBtn.setText('Close');
+    this.applyBtn.setText('Reload now');
+    this.applyBtn.disabled = false;
+    const fresh = this.applyBtn.cloneNode(true);
+    this.applyBtn.replaceWith(fresh);
+    this.applyBtn = fresh;
+    fresh.addEventListener('click', () => this.plugin.reloadObsidian());
+  }
+
+  failed(msg) {
+    this.working = false;
+    if (!this.statusEl) return;
+    this.statusEl.removeClass('vault-lock-info');
+    this.statusEl.addClass('vault-lock-error');
+    this.statusEl.setText('❌ ' + msg);
+    this.cancelBtn.disabled = false;
+    this.cancelBtn.setText('Close');
+  }
+
+  onClose() {
+    this.contentEl.empty();
+    this.statusEl = null;
+  }
+}
+
 // ---------------------------------------------------------------------------
 // Settings tab
 // ---------------------------------------------------------------------------
@@ -7675,6 +8733,16 @@ class VaultLockSettingTab extends PluginSettingTab {
     if (d.enc) this.applyLocalList('enc', d.enc, { silent: true });
     if (d.excl) this.applyLocalList('excl', d.excl, { silent: true });
     if (d.priv) this.applyPrivate(d.priv, { silent: true });
+    if (d.sexcl) this.applySettingsExclude(d.sexcl);
+  }
+
+  // "Leave out" of the Obsidian settings: paths inside the config folder (".obsidian/" in front is dropped).
+  async applySettingsExclude(list) {
+    const p = this.plugin;
+    const pre = p.configDir().toLowerCase() + '/';
+    const next = [...new Map(list.map((x) => (x.toLowerCase().startsWith(pre) ? x.slice(pre.length) : x)).filter(Boolean).map((x) => [x.toLowerCase(), x])).values()];
+    p.settings.settingsSync.exclude = next;
+    await p.saveSettings();
   }
 
   static sameList(a, b) {
@@ -8449,6 +9517,68 @@ class VaultLockSettingTab extends PluginSettingTab {
       }
     }
 
+    // ================================================================ Obsidian settings between devices (2.1)
+    if (g.enabled) {
+      const ss = s.settingsSync;
+      const parts = [['options', 'options'], ['plugins', 'plugins'], ['appearance', 'themes and snippets'], ['layout', 'tab layout']]
+        .filter(([k]) => ss.kinds[k]).map(([, t]) => t);
+      const osSummary = [
+        parts.length ? 'Copies ' + parts.join(', ') : 'Nothing selected',
+        ss.lastUp ? `uploaded from here ${time(ss.lastUp)}` : null,
+        ss.lastDown ? `applied here ${time(ss.lastDown)}` : null,
+      ].filter(Boolean).join(' · ') + '.';
+      if (this.section(
+        c,
+        'osettings',
+        'Obsidian settings between devices',
+        'Copies Obsidian\'s own settings (the .obsidian folder: options, hotkeys, plugins with their settings, themes and CSS snippets) through your GitHub repository, ' +
+          'encrypted like your notes, to set up another device the same way. Only when you ask: upload them from one device and download them on another.',
+        undefined,
+        null,
+        osSummary
+      )) {
+        this.sub(c, 'What this device copies');
+        const kind = (k, name, desc) =>
+          this.row(c, name, desc).addToggle((t) => t.setValue(!!ss.kinds[k]).onChange(async (v) => { ss.kinds[k] = v; await p.saveSettings(); }));
+        kind('options', 'Obsidian options',
+          'The files directly inside .obsidian: general options, hotkeys, core plugins and their settings (daily notes, templates, graph, bookmarks, saved workspaces, property types…).');
+        kind('plugins', 'Community plugins',
+          'Each installed plugin (its code and its settings) and which ones are turned on. Vault Lock itself is never copied: install it by hand on each device.');
+        kind('appearance', 'Themes and CSS snippets', 'Appearance options, themes and CSS snippets.');
+        kind('layout', 'Tab layout',
+          'The open tabs, splits and sidebars. Computers share one layout, and phones and tablets another. Off by default: each device usually keeps its own.');
+        this.folders(
+          c,
+          'Leave out',
+          'Paths inside .obsidian, one per line, that this device never uploads or applies: a plugin (plugins/obsidian-git), one file (plugins/copilot/data.json) or a theme (themes/Minimal). ' +
+            'What this device leaves out stays on GitHub as it is, for your other devices. Per-device setting.',
+          ss.exclude,
+          'plugins/obsidian-git\nplugins/copilot/data.json',
+          'sexcl',
+          (v) => this.applySettingsExclude(v)
+        );
+        this.row(c, 'Tell me when there are new settings', 'After a sync, a message says when GitHub has settings uploaded from another device that this device has not applied.')
+          .addToggle((t) => t.setValue(ss.notify !== false).onChange(async (v) => { ss.notify = v; await p.saveSettings(); }));
+        this.sub(c, 'Copy now');
+        this.row(
+          c,
+          'Upload this device\'s settings',
+          'Replaces the copy on GitHub with what is selected above, encrypted with your password. ' +
+            (ss.lastUp ? `Last upload from here: ${time(ss.lastUp)}. ` : '') +
+            'Update Vault Lock to 2.1 on all your devices first: earlier versions remove the settings folder from GitHub when they sync.'
+        ).addButton((b) => b.setButtonText('Upload').onClick(async () => { await p.uploadSettingsWithNotice(); this.display(); }));
+        this.row(
+          c,
+          'Download settings to this device',
+          'Shows what would change, lets you choose, applies it and reloads Obsidian. Nothing is deleted on this device.' +
+            (ss.lastDown ? ` Last applied here: ${time(ss.lastDown)}.` : '')
+        ).addButton((b) => b.setButtonText('Download…').setCta().onClick(() => {
+          try { if (this.app.setting) this.app.setting.close(); } catch (_) { /* ignore */ }
+          p.downloadSettingsWithPreview();
+        }));
+      }
+    }
+
     // ================================================================ Close Obsidian
     if (!p.isMobileLike) {
       const closeOpen = this.section(
@@ -8588,4 +9718,6 @@ module.exports._internals = {
   argon2Release, ARGON2_WASM_B64, derivePrivateKeys, privateHeaderOf, isPrivateParsed, headerKdf, PasswordModal,
   cipherLike, cipherLikeText, cipherStartIn, cipherStartInDoc, strictCipherBody, editAllowed, lockedEditorExtension,
   BACKUP_DIR, MANIFEST_FILE, remoteNameOf, padmeLen, ghPad, parseManifest, manifestText,
+  SETTINGS_DIR, SETTINGS_INDEX, SETTINGS_TAG, SETTINGS_INDEX_TAG, settingsNameOf, settingsKindOf, safeSettingsPath,
+  parseSettingsIndex, settingsIndexText, settingsCanon, settingsUnitOf, SettingsPreviewModal,
 };

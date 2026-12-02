@@ -359,3 +359,34 @@
 body.is-mobile .vault-lock-loadbar {
   top: calc(env(safe-area-inset-top, 0px) + 64px);
 }
+
+/* 2.1: "Download settings" preview */
+.vault-lock-settings-list {
+  max-height: 50vh;
+  overflow: auto;
+  margin: 8px 0;
+}
+
+.vault-lock-settings-list h4 {
+  margin: 12px 0 4px;
+}
+
+.vault-lock-settings-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 3px 0;
+  cursor: pointer;
+}
+
+.vault-lock-settings-name {
+  flex: 1;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.vault-lock-settings-tag {
+  color: var(--text-muted);
+  font-size: var(--font-ui-smaller);
+  white-space: nowrap;
+}

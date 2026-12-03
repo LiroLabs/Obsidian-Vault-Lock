@@ -17,6 +17,7 @@
  *    copy of each note that is encrypted on this device (same key; never
  *    decrypted, synced or shown by Obsidian).
  *  - Asks for the password when opening (unless it is remembered on this device).
+ *  - Quick access (2.1.2): when opening, "Quick access" (sync later) or "Sync and access".
  *  - Re-encrypts when Obsidian is closed (desktop) or after X minutes of inactivity.
  *  - Syncs with GitHub in both directions, always encrypted: when opening, after X
  *    minutes of inactivity (its own timer), when closing and with the 🔄 button.
@@ -153,6 +154,7 @@ const BATCH_ENTRIES = 300;
 const MIN_PW = 14; // or a passphrase of 4+ words with at least MIN_PHRASE characters
 const MIN_PHRASE = 16;
 const IO_PARALLEL = 8; // files encrypted/decrypted at the same time
+const QUICK_SYNC_QUIET = 20000; // quick access: the delayed sync waits for 20 s without touching anything
 const SYNC_IDLE_MIN = 10; // "Sync after X minutes of inactivity": minimum (fewer commits on GitHub)
 const SELF_WRITE_MS = 3000; // a change Obsidian reports this soon after the plugin wrote the file is the plugin's own
 const CLOSE_ASK_S = 15; // close window: seconds before "Save and close" applies by itself
@@ -1606,6 +1608,8 @@ function defaultSettings() {
     verifier: null,
     inactivityMinutes: 60, // encrypt on this device after X minutes of inactivity (0 = off)
     syncIdleMinutes: 10, // sync with GitHub after X minutes of inactivity (0 = off, minimum SYNC_IDLE_MIN)
+    quickAccess: 'mobile', // 2.1.2: screen "Quick access / Sync and access" when opening: 'off' | 'mobile' | 'all'
+    quickSyncMinutes: 10, // 2.1.2: after "Quick access", sync with GitHub X minutes later (in the background)
     askOnClose: false, // "Close Obsidian": ask what to do when the X is clicked
     uiOpen: {}, // settings sections left unfolded on this device
     ctimes: {}, // path -> oldest known creation date (createdTime() gives it to templates)
@@ -1764,6 +1768,7 @@ class VaultLockPlugin extends Plugin {
     });
     this.addCommand({ id: 'clean-conflicts', name: 'Remove identical conflict copies', callback: () => this.cleanConflictCopies() });
     this.addCommand({ id: 'sync-now', name: 'Sync with GitHub now', callback: () => this.syncNowWithNotice() });
+    this.addCommand({ id: 'remove-empty-folders', name: 'Remove empty folders (shows them first)', callback: () => this.cleanEmptyFolders() });
     this.addCommand({ id: 'upload-settings', name: 'Upload Obsidian settings to GitHub', callback: () => this.uploadSettingsWithNotice() });
     this.addCommand({ id: 'download-settings', name: 'Download Obsidian settings from GitHub (shows the changes first)', callback: () => this.downloadSettingsWithPreview() });
     this.addCommand({ id: 'measure-kdf', name: 'Measure the key derivation (Argon2id) on this device', callback: () => this.measureKdf() });
@@ -1958,6 +1963,9 @@ class VaultLockPlugin extends Plugin {
     st.syncIdleMinutes = sim > 0 ? Math.max(SYNC_IDLE_MIN, Math.round(sim)) : 0;
     const im = Number(st.inactivityMinutes);
     st.inactivityMinutes = im > 0 ? Math.round(im) : 0;
+    if (!['off', 'mobile', 'all'].includes(st.quickAccess)) st.quickAccess = 'mobile';
+    const qm = Math.round(Number(st.quickSyncMinutes));
+    st.quickSyncMinutes = qm >= 1 ? qm : 10;
   }
 
   static parseFolders(text) {
@@ -3247,6 +3255,80 @@ class VaultLockPlugin extends Plugin {
     return true;
   }
 
+  // ------------------------------------------------------- quick access (2.1.2)
+  // Before the sync on opening, a screen with two buttons: "Quick access" opens the notes at once and
+  // leaves the sync for later (quickSyncMinutes, in the background); "Sync and access" syncs first, as
+  // before. Only on the devices chosen in "Quick access when opening" (by default phones and tablets).
+  quickAccessHere() {
+    const q = this.settings.quickAccess;
+    return q === 'all' || (q === 'mobile' && this.isMobilePlatform());
+  }
+
+  quickSyncMinutes() {
+    const n = Math.round(Number(this.settings.quickSyncMinutes));
+    return n >= 1 ? n : 10;
+  }
+
+  // true = sync now (screen "Syncing…"), false = quick access (the sync is scheduled).
+  async syncNowOrLater() {
+    if (!this.quickAccessHere()) return true;
+    const now = await this.askStartupSync();
+    if (now) {
+      this.renderBusy('Syncing with GitHub…');
+    } else {
+      this.renderBusy('Opening…');
+      this.deferredSyncAt = Date.now() + this.quickSyncMinutes() * 60000;
+      this.log(`quick access: sync with GitHub in ${this.quickSyncMinutes()} min`);
+    }
+    return now;
+  }
+
+  askStartupSync() {
+    return new Promise((resolve) => {
+      const box = this.overlayBox();
+      box.createDiv({ cls: 'vault-lock-icon', text: '🔐' });
+      box.createEl('h2', { text: 'Vault Lock' });
+      const g = this.settings.github;
+      box.createEl('p', {
+        cls: 'vault-lock-info',
+        text: g.lastSync ? 'Last sync with GitHub: ' + new Date(g.lastSync).toLocaleString() + '.' : 'Not synced with GitHub yet.',
+      });
+      const btns = box.createDiv({ cls: 'vault-lock-buttons vault-lock-quick' });
+      const quick = btns.createEl('button', { cls: 'mod-cta', text: '⚡ Quick access' });
+      const sync = btns.createEl('button', { text: '🔄 Sync and access' });
+      box.createEl('p', {
+        cls: 'vault-lock-info',
+        text: `Quick access opens the notes now; the sync with GitHub runs in the background about ${this.quickSyncMinutes()} min later (or with the 🔄 button). ` +
+          'Sync and access first downloads what changed on your other devices.',
+      });
+      let done = false;
+      const pick = (v) => {
+        if (done) return;
+        done = true;
+        this.overlaySubmit = null;
+        resolve(v);
+      };
+      quick.addEventListener('click', () => pick(false));
+      sync.addEventListener('click', () => pick(true));
+      this.overlaySubmit = () => pick(false);
+      setTimeout(() => { try { quick.focus(); } catch (_) { /* ignore */ } }, 50);
+    });
+  }
+
+  // The sync left for later by "Quick access": a normal sync (uploads and downloads), in the background.
+  async runDeferredSync() {
+    try {
+      const t0 = Date.now();
+      const r = await this.syncToGitHub();
+      this.log(`sync after quick access in ${((Date.now() - t0) / 1000).toFixed(1)} s: ${this.syncSummary(r)}`);
+      if (r.downloaded || r.deletedLocal || r.conflicts) new Notice('Vault Lock: ' + this.syncSummary(r), 8000);
+      this.refreshSettingTab();
+    } catch (e) {
+      this.log('sync after quick access failed: ' + e.message);
+      if (!e.repoGone) new Notice('Vault Lock: the sync after quick access failed (' + e.message + '). Use the 🔄 button to try again.', 10000);
+    }
+  }
+
   // Opening with the remembered key: no password.
   async autoUnlock() {
     const keys = this.rememberedKeys;
@@ -3261,7 +3343,7 @@ class VaultLockPlugin extends Plugin {
       if (keys.storedProt === 'none' && !this.fsx.isNode) this.rememberKeysIfAllowed();
       await this.loadToken();
       if (!this.token || !this.settings.github.owner) await this.restoreConfigBackup();
-      if (this.settings.github.syncOnUnlock && this.canSync()) {
+      if (this.settings.github.syncOnUnlock && this.canSync() && (await this.syncNowOrLater())) {
         try {
           const r = await this.syncToGitHub((t, d, n) => this.setBusyText(t, d, n));
           if (r.downloaded || r.deletedLocal || r.conflicts) new Notice(this.syncSummary(r), 8000);
@@ -3750,6 +3832,13 @@ class VaultLockPlugin extends Plugin {
         idle >= sm * 60000 && this.syncIdleHandled !== this.lastActivity) {
       this.syncIdleHandled = this.lastActivity;
       this.syncOnIdle();
+      return;
+    }
+    // "Quick access": the sync left for later, once its time has come and nothing was touched for a moment
+    if (this.deferredSyncAt && Date.now() >= this.deferredSyncAt && idle >= QUICK_SYNC_QUIET &&
+        this.status === 'unlocked' && this.keys && !this.busy && !this.syncing && this.syncOn() && this.canSync()) {
+      this.deferredSyncAt = null;
+      this.runDeferredSync();
     }
   }
 
@@ -4185,7 +4274,7 @@ class VaultLockPlugin extends Plugin {
     // 2.1.1: also here. If the settings could not be read at startup (data.json empty or damaged), Vault Lock
     // starts as not set up and the buttons were never added, even after the password brought the settings back.
     this.addRibbons();
-    if (this.settings.github.syncOnUnlock && this.canSync()) {
+    if (this.settings.github.syncOnUnlock && this.canSync() && (await this.syncNowOrLater())) {
       try {
         const r = await this.syncToGitHub((t, d, n) => this.setBusyText(t, d, n));
         if (r.downloaded || r.deletedLocal || r.conflicts) new Notice(this.syncSummary(r), 8000);
@@ -5331,6 +5420,79 @@ class VaultLockPlugin extends Plugin {
     await this.pruneBackupDirs(bp);
   }
 
+  // 2.1.2: removes the folders (and their parent folders) that the given removed files left empty, the
+  // deepest first. Never the config folder, .git, the trash or the backups, and never a folder with
+  // anything inside (checked on disk).
+  async pruneEmptyDirs(paths) {
+    if (!this.fsx || typeof this.fsx.rmdirIfEmpty !== 'function') return 0;
+    const skip = new Set([...this.skipTop(), TRASH_DIR].map((x) => x.toLowerCase()));
+    const dirs = new Set();
+    for (const p of paths || []) {
+      const segs = String(p).split('/');
+      if (segs.length < 2 || skip.has(segs[0].toLowerCase())) continue;
+      for (let i = segs.length - 1; i >= 1; i--) dirs.add(segs.slice(0, i).join('/'));
+    }
+    const list = [...dirs].sort((a, b) => b.split('/').length - a.split('/').length);
+    let n = 0;
+    for (const d of list) {
+      if (await this.fsx.rmdirIfEmpty(d)) n++;
+    }
+    return n;
+  }
+
+  // Command "Remove empty folders": the folders with no file inside (only empty folders, or nothing),
+  // shown first. For the ones left behind by syncs of versions before 2.1.2.
+  cleanEmptyFolders() {
+    const root = this.app.vault.getRoot();
+    const skip = new Set([...this.skipTop(), TRASH_DIR].map((x) => x.toLowerCase()));
+    const isFolder = (f) => f && Array.isArray(f.children);
+    const memo = new Map();
+    const empty = (f) => {
+      if (memo.has(f)) return memo.get(f);
+      const v = f.children.every((c) => isFolder(c) && empty(c));
+      memo.set(f, v);
+      return v;
+    };
+    const all = [];
+    const top = [];
+    const walk = (f, inEmpty) => {
+      for (const c of f.children || []) {
+        if (!isFolder(c)) continue;
+        if (f === root && skip.has(String(c.name).toLowerCase())) continue;
+        const e = inEmpty || empty(c);
+        if (e) {
+          all.push(c.path);
+          if (!inEmpty) top.push(c.path);
+        }
+        walk(c, e);
+      }
+    };
+    walk(root, false);
+    if (!top.length) {
+      new Notice('Vault Lock: there are no empty folders.');
+      return;
+    }
+    const shown = top.slice(0, 25).join('\n') + (top.length > 25 ? `\n… and ${top.length - 25} more` : '');
+    const modal = new ConfirmModal(
+      this.app,
+      `Remove ${top.length} empty folder(s)?`,
+      'They have no notes or files inside (only empty folders, if any):\n\n' + shown,
+      async () => {
+        const list = all.slice().sort((a, b) => b.split('/').length - a.split('/').length);
+        let n = 0;
+        for (const d of list) {
+          try { if (await this.fsx.rmdirIfEmpty(d)) n++; } catch (_) { /* ignore */ }
+        }
+        new Notice(`Vault Lock: ${n} empty folder(s) removed.`);
+      },
+      'Remove',
+      'Cancel'
+    );
+    const open = modal.onOpen.bind(modal);
+    modal.onOpen = () => { open(); modal.contentEl.querySelectorAll('p').forEach((el) => { el.style.whiteSpace = 'pre-wrap'; }); };
+    modal.open();
+  }
+
   async pruneBackupDirs(bp) {
     if (typeof this.fsx.rmdirIfEmpty !== 'function') return;
     let d = bp.slice(0, bp.lastIndexOf('/'));
@@ -6251,6 +6413,14 @@ class VaultLockPlugin extends Plugin {
       for (const p of toDeleteLocal) {
         try { await this.removeLocal(p); } catch (e) { this.log(`could not remove ${p} (deleted on GitHub): ${e.message}`); }
       }
+      // 2.1.2: Git keeps files, not folders. A folder emptied on another device (its notes moved or
+      // deleted) never arrives as a deletion: the folders that these deletions left empty go too.
+      if (toDeleteLocal.length) {
+        try {
+          const nd = await this.pruneEmptyDirs(toDeleteLocal);
+          if (nd) this.log(`${nd} folder(s) left empty by files deleted on GitHub: removed`);
+        } catch (e) { this.log('empty folders not removed: ' + e.message); }
+      }
 
       // Files that have not changed: their local date is never touched (Obsidian sets it, or the
       // plugin that rewrites the note). The index keeps the oldest date known for that content,
@@ -6432,6 +6602,7 @@ class VaultLockPlugin extends Plugin {
       }
       // nothing left pending: until something changes, syncing again would find nothing to upload
       if (!pending.size && !damagedL.length) this.syncedSeq = seq0;
+      this.deferredSyncAt = null; // a complete sync: the one left for later by "Quick access" is no longer needed
       if (!this.quitting) this.checkSettingsNews(st.settingsIndexSha);
       return {
         uploaded: uploaded.length,
@@ -9344,7 +9515,7 @@ class VaultLockSettingTab extends PluginSettingTab {
     const closeSummary = s.askOnClose ? 'On: asks what to do when you click the X.' : 'Off: applies local encryption and sync without asking.';
 
     c.createEl('h2', { text: 'Vault Lock ' + ((p.manifest && p.manifest.version) || '') });
-    c.createEl('p', { cls: 'setting-item-description', text: 'by FocusWard' });
+    c.createEl('p', { cls: 'setting-item-description', text: 'by LiroLabs' });
     new Setting(c)
       .setName('Status')
       .setDesc(p.statusText() + (configured || s.localEncrypt || g.enabled ? '' : ' Turn on "Local encryption" or "Sync with GitHub" to start.'));
@@ -9633,6 +9804,27 @@ class VaultLockSettingTab extends PluginSettingTab {
           `0 = disabled; minimum ${SYNC_IDLE_MIN} minutes.`,
         () => s.syncIdleMinutes,
         (n) => { s.syncIdleMinutes = n > 0 ? Math.max(SYNC_IDLE_MIN, n) : 0; }
+      );
+      this.row(
+        c,
+        'Quick access when opening',
+        'Before syncing when Obsidian opens, shows two buttons: "⚡ Quick access" opens the notes at once and syncs later, ' +
+          'in the background; "🔄 Sync and access" syncs first, as without this option. Only if "Download changes when unlocking" is on. ' +
+          '(This device: ' + (p.isMobilePlatform() ? 'phone or tablet' : 'computer') + '.)'
+      ).addDropdown((d) =>
+        d.addOption('off', 'Off (always sync first)')
+          .addOption('mobile', 'Phones and tablets')
+          .addOption('all', 'All devices')
+          .setValue(s.quickAccess || 'mobile')
+          .onChange(async (v) => { s.quickAccess = v; await p.saveSettings(); })
+      );
+      this.minutes(
+        c,
+        'Sync after quick access (minutes)',
+        'After "⚡ Quick access", the sync with GitHub runs this many minutes later, in the background, as soon as you have not touched anything for 20 seconds ' +
+          '(if you leave the app and come back later, when you come back). The 🔄 button syncs at any moment. Minimum 1.',
+        () => s.quickSyncMinutes,
+        (n) => { s.quickSyncMinutes = n >= 1 ? n : 1; }
       );
 
       this.sub(c, 'Sync now');

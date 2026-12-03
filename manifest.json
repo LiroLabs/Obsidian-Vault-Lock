@@ -1,9 +1,9 @@
 {
   "id": "vault-lock-crypt",
   "name": "Vault Lock",
-  "version": "2.1.1",
+  "version": "2.1.3",
   "minAppVersion": "1.5.0",
   "description": "Encrypts the vault (or only the folders you choose) with AES-256-GCM and an Argon2id key, keeps private folders encrypted until you open them with your password, and syncs an encrypted copy with GitHub across devices, with the names of notes and folders hidden. Also copies Obsidian's settings, plugins and themes between devices.",
-  "author": "FocusWard",
+  "author": "LiroLabs",
   "isDesktopOnly": false
 }

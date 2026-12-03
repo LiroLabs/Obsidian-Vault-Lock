@@ -86,6 +86,8 @@ const ARGON2_LIMITS = { mMin: 8, mMax: 1048576, tMax: 10, pMax: 8 }; // accepted
 const MAX_EXTRA_KEYS = 4; // other keys (older passwords) derived at most while decrypting
 const OTHER_KEY = 'encrypted with another key (password changed on another device? use "Reconnect to GitHub")';
 const TMP_EXT = '.vaultlock-tmp';
+const SETTINGS_BACKUP_FILE = 'data.backup.json'; // 2.1.1: spare copy of data.json
+const SETTINGS_BACKUP_EVERY = 5 * 60 * 1000;
 const VERIFIER_TEXT = 'VAULT-LOCK-OK';
 const INIT_FILE = '.vault-lock-init';
 const OLD_TFA_FILE = '.vaultlock-2fa'; // 2FA settings of versions before 2.0 (2FA was removed): deleted
@@ -106,6 +108,12 @@ const SETTINGS_TAG = '/settings/'; // + path inside the config folder: the path 
 const SETTINGS_INDEX_TAG = '/settings'; // the path of its file list (vault paths never start with '/', so they never meet)
 const SETTINGS_FORMAT = 1;
 const SETTINGS_MAX_FILE = 50 * 1024 * 1024; // larger files of the config folder are not copied
+// 2.1.1: caches that plugins keep in their folder (Text Extractor keeps one small file per image) are not
+// settings: they are never copied. A plugin folder with more files than this is copied without its subfolders,
+// and an upload with more files than SETTINGS_MAX_FILES is refused.
+const SETTINGS_CACHE_DIRS = new Set(['cache', '.cache', 'caches', 'tmp', 'temp', 'logs']);
+const SETTINGS_MAX_PLUGIN_FILES = 400;
+const SETTINGS_MAX_FILES = 3000;
 const SETTINGS_KINDS = ['options', 'plugins', 'appearance', 'layout'];
 const SETTINGS_JUNK = new Set(['.ds_store', 'thumbs.db', 'desktop.ini']);
 const SETTINGS_MERGED = new Set(['community-plugins.json', 'appearance.json', 'app.json']); // merged with this device's own when applied
@@ -725,6 +733,7 @@ function settingsKindOf(rel) {
   const last = segs[segs.length - 1].toLowerCase();
   if (SETTINGS_JUNK.has(last) || rel.endsWith(TMP_EXT)) return null;
   if (segs.some((s) => s === '.git' || s === 'node_modules')) return null;
+  if (settingsCacheDir(segs.slice(0, -1))) return null;
   if (segs.length === 1) {
     if (rel === 'workspace.json' || rel === 'workspace-mobile.json') return 'layout';
     if (rel === 'appearance.json') return 'appearance';
@@ -734,6 +743,12 @@ function settingsKindOf(rel) {
   if (segs[0] === 'plugins') return segs.length >= 3 ? 'plugins' : null;
   if (segs[0] === 'themes' || segs[0] === 'snippets') return 'appearance';
   return 'options';
+}
+
+// Is this folder a plugin's cache folder, or inside one? dirSegs: the folder's path inside the config folder, split.
+function settingsCacheDir(dirSegs) {
+  if (dirSegs[0] !== 'plugins' || dirSegs.length < 3) return false;
+  return dirSegs.slice(2).some((x) => SETTINGS_CACHE_DIRS.has(String(x).toLowerCase()));
 }
 
 // A path inside the config folder that can be written safely (it never leaves the folder).
@@ -1885,7 +1900,7 @@ class VaultLockPlugin extends Plugin {
 
   // ---------------------------------------------------------------- settings
   async loadSettings() {
-    const d = (await this.loadData()) || {};
+    const d = (await this.readSettingsFile()) || {};
     this.settings = Object.assign(defaultSettings(), d);
     this.settings.github = Object.assign(defaultSettings().github, d.github || {});
     if (!Array.isArray(this.settings.lastOpenFiles)) this.settings.lastOpenFiles = [];
@@ -2100,8 +2115,57 @@ class VaultLockPlugin extends Plugin {
   }
 
   async saveSettings() {
-    await this.saveData(this.settings);
+    await this.writeSettingsFile(this.settings);
     this.updateCover();
+  }
+
+  // 2.1.1: data.json is written whole or not at all (a copy first, then renamed over it): a window closed or
+  // a computer turned off while saving can no longer leave it empty. A spare copy (data.backup.json) is
+  // kept, read when data.json cannot be read.
+  pluginDir() {
+    return (this.manifest && this.manifest.dir) || `${this.app.vault.configDir || '.obsidian'}/plugins/vault-lock-crypt`;
+  }
+
+  async writeSettingsFile(data) {
+    const text = JSON.stringify(data, null, 2);
+    const dir = this.pluginDir();
+    let written = false;
+    if (fs && this.fsx && this.fsx.isNode) {
+      try {
+        const abs = this.fsx.abs(dir + '/data.json');
+        const tmp = abs + TMP_EXT;
+        await fs.promises.writeFile(tmp, text);
+        await fs.promises.rename(tmp, abs);
+        written = true;
+      } catch (e) {
+        this.log('data.json: atomic save failed, saving the usual way: ' + e.message);
+      }
+    }
+    if (!written) await this.saveData(data);
+    if (!this.lastSettingsBackup || Date.now() - this.lastSettingsBackup > SETTINGS_BACKUP_EVERY) {
+      this.lastSettingsBackup = Date.now();
+      try { await this.app.vault.adapter.write(dir + '/' + SETTINGS_BACKUP_FILE, text); } catch (_) { /* ignore */ }
+    }
+  }
+
+  // data.json as Obsidian read it, or the spare copy when it is empty or damaged.
+  async readSettingsFile() {
+    let d = null;
+    try { d = await this.loadData(); } catch (_) { d = null; }
+    if (d && typeof d === 'object' && !Array.isArray(d)) return d;
+    const a = this.app.vault.adapter;
+    const dir = this.pluginDir();
+    try {
+      if (!(await a.exists(dir + '/data.json'))) return d; // first start: nothing to recover
+      const b = await a.read(dir + '/' + SETTINGS_BACKUP_FILE);
+      const j = JSON.parse(b);
+      if (j && typeof j === 'object' && !Array.isArray(j)) {
+        console.warn('[Vault Lock] data.json could not be read: using its spare copy (data.backup.json)');
+        this.settingsRecovered = true;
+        return j;
+      }
+    } catch (_) { /* no spare copy */ }
+    return d;
   }
 
   // ------------------------------------------------------- startup cover
@@ -2470,7 +2534,10 @@ class VaultLockPlugin extends Plugin {
     this.captureLayout();
     try {
       const dir = (this.manifest && this.manifest.dir) || `${this.app.vault.configDir}/plugins/vault-lock-crypt`;
-      fs.writeFileSync(this.fsx.abs(dir + '/data.json'), JSON.stringify(this.settings, null, 2));
+      // written whole or not at all (2.1.1): the window may be destroyed while this runs
+      const abs = this.fsx.abs(dir + '/data.json');
+      fs.writeFileSync(abs + TMP_EXT, JSON.stringify(this.settings, null, 2));
+      fs.renameSync(abs + TMP_EXT, abs);
     } catch (_) { /* ignore */ }
     const t0 = Date.now();
     const views = new Map();
@@ -4115,6 +4182,9 @@ class VaultLockPlugin extends Plugin {
   }
 
   async completeUnlock(pw) {
+    // 2.1.1: also here. If the settings could not be read at startup (data.json empty or damaged), Vault Lock
+    // starts as not set up and the buttons were never added, even after the password brought the settings back.
+    this.addRibbons();
     if (this.settings.github.syncOnUnlock && this.canSync()) {
       try {
         const r = await this.syncToGitHub((t, d, n) => this.setBusyText(t, d, n));
@@ -4369,7 +4439,7 @@ class VaultLockPlugin extends Plugin {
     }
     if (st.hasInit) batch.push({ path: INIT_FILE, mode: '100644', type: 'blob', sha: null });
     await flush();
-    const fin = await this.ghOk('GET', `${R}/git/trees/${cur}?recursive=1`);
+    const fin = await this.listVaultTree(R, cur);
     const got = new Map((fin.tree || []).filter((t) => t.type === 'blob').map((t) => [t.path, t.sha]));
     for (const [nm, e] of files) if (got.get(nm) !== e.s) throw new Error(`GitHub stored ${e.p} differently than expected`);
     const repoId = hex(randomBytes(16));
@@ -5479,6 +5549,32 @@ class VaultLockPlugin extends Plugin {
     if (this.settings.settingsSync) this.settings.settingsSync.seq = 0; // the settings copy's version belongs to the repository too
   }
 
+  // 2.1.1: the repository's files without listing the whole tree at once (GitHub answered "500" when the
+  // settings folder held thousands of files): the top folder, then f/ on its own. settings/ is skipped (it has
+  // a file list of its own); with opts.settingsIndex, only its index is looked up. Other folders (not made by
+  // Vault Lock) are listed whole, so they are still reported. Same shape as a recursive listing.
+  async listVaultTree(R, treeSha, opts = {}) {
+    const out = [];
+    const root = await this.ghOk('GET', `${R}/git/trees/${treeSha}`);
+    if (root.truncated) throw new Error('The repository tree is too large to list.');
+    for (const t of root.tree || []) {
+      if (t.type !== 'tree') { out.push(t); continue; }
+      if (t.path === SETTINGS_DIR) {
+        if (!opts.settingsIndex) continue;
+        const sub = await this.ghOk('GET', `${R}/git/trees/${t.sha}`);
+        const ix = (sub.tree || []).find((x) => x.type === 'blob' && SETTINGS_DIR + '/' + x.path === SETTINGS_INDEX);
+        if (ix) out.push({ ...ix, path: SETTINGS_INDEX });
+        continue;
+      }
+      out.push(t);
+      const rec = t.path === BLOB_DIR ? '' : '?recursive=1';
+      const sub = await this.ghOk('GET', `${R}/git/trees/${t.sha}${rec}`);
+      if (sub.truncated) throw new Error('The repository tree is too large to list.');
+      for (const x of sub.tree || []) out.push({ ...x, path: t.path + '/' + x.path });
+    }
+    return { tree: out, truncated: false };
+  }
+
   // Reads the repository: branch, tree and file list. opts.keys: the key of the file list (default: the
   // vault key); null = do not decrypt it yet (clone: the key is derived from the list itself).
   // opts.noCreate: do not initialize an empty repository. A repository that is not empty and has no file
@@ -5493,8 +5589,7 @@ class VaultLockPlugin extends Plugin {
     if (!headSha) return st;
     const commit = await this.ghOk('GET', `${R}/git/commits/${headSha}`);
     st.baseTree = commit.tree.sha;
-    const treeRes = await this.ghOk('GET', `${R}/git/trees/${st.baseTree}?recursive=1`);
-    if (treeRes.truncated) throw new Error('The repository tree is too large to list.');
+    const treeRes = await this.listVaultTree(R, st.baseTree, { settingsIndex: true });
     for (const t of treeRes.tree || []) {
       if (t.type !== 'blob') continue;
       if (t.path === INIT_FILE) st.hasInit = true;
@@ -5791,7 +5886,7 @@ class VaultLockPlugin extends Plugin {
     if (st.hasInit) batch.push({ path: INIT_FILE, mode: '100644', type: 'blob', sha: null });
     await flush();
     // GitHub must hold exactly what the file list will pin
-    const fin = await this.ghOk('GET', `${R}/git/trees/${cur}?recursive=1`);
+    const fin = await this.listVaultTree(R, cur);
     const got = new Map((fin.tree || []).filter((t) => t.type === 'blob').map((t) => [t.path, t.sha]));
     for (const [nm, e] of files) if (got.get(nm) !== e.s) throw new Error(`GitHub stored ${e.p} differently than expected. Nothing was moved; sync again.`);
     if (rcfg) {
@@ -6270,7 +6365,7 @@ class VaultLockPlugin extends Plugin {
       if (cur !== baseTree || pushCfg || !man || filesText(listed) !== filesText(man.files)) {
         if (uploaded.length || repaired) {
           // GitHub must hold exactly what the file list will pin
-          const fin = await this.ghOk('GET', `${R}/git/trees/${cur}?recursive=1`);
+          const fin = await this.listVaultTree(R, cur);
           const got = new Map((fin.tree || []).filter((t) => t.type === 'blob').map((t) => [t.path, t.sha]));
           for (const [rel, l] of uploaded) {
             if (got.get(await this.remoteName(rel)) !== l) throw new Error(`GitHub stored ${rel} differently than expected. Nothing was changed; sync again.`);
@@ -7661,7 +7756,12 @@ class VaultLockPlugin extends Plugin {
   async listConfigFiles() {
     const cd = this.configDir();
     const out = [];
-    const skipDir = (name) => name === '.git' || name === 'node_modules';
+    // rel: the folder's path inside the config folder
+    const skipDir = (rel) => {
+      const segs = rel.split('/');
+      const name = segs[segs.length - 1];
+      return name === '.git' || name === 'node_modules' || settingsCacheDir(segs);
+    };
     if (this.fsx.isNode) {
       const walk = async (rel) => {
         let ents;
@@ -7672,7 +7772,7 @@ class VaultLockPlugin extends Plugin {
         }
         for (const e of ents) {
           const r = rel ? rel + '/' + e.name : e.name;
-          if (e.isDirectory()) { if (!skipDir(e.name)) await walk(r); } else if (e.isFile()) out.push(r);
+          if (e.isDirectory()) { if (!skipDir(r)) await walk(r); } else if (e.isFile()) out.push(r);
         }
       };
       await walk('');
@@ -7688,7 +7788,7 @@ class VaultLockPlugin extends Plugin {
         }
         for (const d of l.folders || []) {
           const p = d.replace(/^\/+/, '');
-          if (p.startsWith(pre) && !skipDir(p.split('/').pop())) await walk(p);
+          if (p.startsWith(pre) && !skipDir(p.slice(pre.length))) await walk(p);
         }
       };
       await walk(cd);
@@ -7833,9 +7933,31 @@ class VaultLockPlugin extends Plugin {
     const rs = await this.readSettingsRemote(R, branch, keys, { create: true, allowStale: true });
     say('reading this device\'s settings…');
     const cd = this.configDir();
-    const rels = (await this.listConfigFiles()).filter((r) => safeSettingsPath(r) && this.settingsHandled(r));
+    let rels = (await this.listConfigFiles()).filter((r) => safeSettingsPath(r) && this.settingsHandled(r));
     const local = new Map(); // name on GitHub -> { p, s, n, data }
     const skipped = [];
+    // A plugin folder with too many files (data it keeps for itself, not settings): only its own files go,
+    // not its subfolders.
+    const perPlugin = new Map();
+    for (const r of rels) {
+      const d = settingsPluginDir(r);
+      if (d) perPlugin.set(d, (perPlugin.get(d) || 0) + 1);
+    }
+    const crowded = new Set([...perPlugin].filter(([, c]) => c > SETTINGS_MAX_PLUGIN_FILES).map(([d]) => d));
+    if (crowded.size) {
+      rels = rels.filter((r) => {
+        const d = settingsPluginDir(r);
+        if (!d || !crowded.has(d)) return true;
+        return r.split('/').length === 3; // plugins/<folder>/<file>
+      });
+      for (const d of crowded) skipped.push(`plugins/${d}: only its own files (${perPlugin.get(d)} files with its subfolders, more than ${SETTINGS_MAX_PLUGIN_FILES})`);
+    }
+    if (rels.length > SETTINGS_MAX_FILES) {
+      throw new Error(
+        `${rels.length} files to upload, more than ${SETTINGS_MAX_FILES}: that is not settings any more. ` +
+          'Leave out the folders that hold data (Settings → Vault Lock → Obsidian settings between devices → Leave out). Nothing was uploaded.'
+      );
+    }
     await runPool(rels, IO_PARALLEL, async (rel) => {
       try {
         const st = await this.fsx.stat(cd + '/' + rel);
@@ -7854,7 +7976,12 @@ class VaultLockPlugin extends Plugin {
     const files = new Map();
     if (rs.index) {
       for (const [n, e] of rs.index.files) {
-        if (!this.settingsHandled(e.p) && !this.settingsNever(e.p) && rs.tree.get(n) === e.s) files.set(n, { p: e.p, s: e.s, n: e.n });
+        // only real settings files (never a cache left there by 2.1.0, nor a crowded plugin folder's subfolders)
+        const pd = settingsPluginDir(e.p);
+        const crowdedSub = pd && crowded.has(pd) && e.p.split('/').length > 3;
+        if (settingsKindOf(e.p) && !crowdedSub && !this.settingsHandled(e.p) && !this.settingsNever(e.p) && rs.tree.get(n) === e.s) {
+          files.set(n, { p: e.p, s: e.s, n: e.n });
+        }
       }
     }
     for (const [n, x] of local) files.set(n, { p: x.p, s: x.s, n: x.n });

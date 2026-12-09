@@ -159,6 +159,155 @@ const inTrash = (rel) => rel === TRASH_DIR || rel.startsWith(TRASH_DIR + '/');
 const IDX_HLEN = 10;    // sha characters stored in the index (which content each date belongs to)
 const MTIME_TOL = 2000; // tolerance (ms) when comparing dates across file systems
 const CONFLICT_RE = /^(.*) \((?:conflicto|conflict) \d{4}-\d{2}-\d{2} \d{4}\)(\.[^./]+)?$/;
+
+// 2.1.6: front matter fields that never cause a conflict. Linter and similar plugins rewrite them on each device
+// (the date of the last change, a hash of the text), so two devices can end up with the same note that differs
+// only there.
+const CONFLICT_FREE_DEFAULT = 'updated, hash, modified, date modified';
+function conflictFreeSet(text) {
+  return new Set(String(text || '').split(',').map((f) => f.trim().replace(/^["']|["']$/g, '').trim().toLowerCase()).filter(Boolean));
+}
+// A top-level "key:" line of a front matter, and where the front matter ends (the line of the closing ---, or -1).
+const FM_KEY_RE = /^(?:"([^"]*)"|'([^']*)'|([^\s:#'"\-][^:]*?))[ \t]*:(?:[ \t]|$)/;
+function fmKey(line) {
+  const m = FM_KEY_RE.exec(line.replace(/\r$/, ''));
+  return m ? (m[1] !== undefined ? m[1] : m[2] !== undefined ? m[2] : m[3]).trim().toLowerCase() : null;
+}
+function fmEnd(lines) {
+  if (!lines.length || lines[0].replace(/\r$/, '') !== '---') return -1;
+  for (let i = 1; i < lines.length; i++) if (lines[i].replace(/\r$/, '') === '---') return i;
+  return -1;
+}
+function utf8Text(bytes) {
+  try { return new TextDecoder('utf-8', { fatal: true }).decode(bytes); } catch (_) { return null; }
+}
+// The text of a note without those fields in its front matter; null if it is not UTF-8 text or has no front matter.
+function withoutFields(bytes, fields) {
+  const t = utf8Text(bytes);
+  if (t === null) return null;
+  const lines = t.split('\n');
+  const end = fmEnd(lines);
+  if (end < 0) return null;
+  const out = [lines[0]];
+  let skip = false;
+  for (let i = 1; i < end; i++) {
+    const ln = lines[i].replace(/\r$/, '');
+    if (skip && (/^[ \t]/.test(ln) || /^-(\s|$)/.test(ln))) continue; // the value of a removed field goes on
+    const key = fmKey(ln);
+    skip = !!key && fields.has(key);
+    if (!skip) out.push(lines[i]);
+  }
+  return out.concat(lines.slice(end)).join('\n');
+}
+
+// 2.1.6: "Automatically merge". Three-way merge of a Markdown note, line by line, against the last version that
+// both devices had (the base): what each device changed in a different place is combined. If both changed the
+// same lines, or lines next to each other, there is no merge (null) and the note gets its conflict copy, as with
+// "Create conflict file". In the front matter, a clash only between fields that never cause a conflict
+// ("updated", "hash"…) takes GitHub's lines.
+const MERGE_MAX_BYTES = 2 * 1024 * 1024;
+const MERGE_MAX_EDITS = 1000; // lines added or removed on one side; with more, no merge
+// For each line of a, the line of b it pairs with in a longest common subsequence (-1: none); null if the copies
+// differ in more than MERGE_MAX_EDITS lines. Myers' diff, after removing the common start and end.
+function lcsMatch(a, b) {
+  const out = new Int32Array(a.length).fill(-1);
+  let s = 0;
+  while (s < a.length && s < b.length && a[s] === b[s]) { out[s] = s; s++; }
+  let ea = a.length;
+  let eb = b.length;
+  while (ea > s && eb > s && a[ea - 1] === b[eb - 1]) { ea--; eb--; out[ea] = eb; }
+  const n = ea - s;
+  const m = eb - s;
+  if (!n || !m) return out;
+  const dmax = Math.min(n + m, MERGE_MAX_EDITS);
+  const off = dmax + 1;
+  const v = new Int32Array(2 * dmax + 3);
+  const trace = []; // v before each round d, for k = -d-1 … d+1
+  let found = -1;
+  for (let d = 0; d <= dmax && found < 0; d++) {
+    trace.push(v.slice(off - d - 1, off + d + 2));
+    for (let k = -d; k <= d; k += 2) {
+      let x = k === -d || (k !== d && v[off + k - 1] < v[off + k + 1]) ? v[off + k + 1] : v[off + k - 1] + 1;
+      let y = x - k;
+      while (x < n && y < m && a[s + x] === b[s + y]) { x++; y++; }
+      v[off + k] = x;
+      if (x >= n && y >= m) { found = d; break; }
+    }
+  }
+  if (found < 0) return null;
+  let x = n;
+  let y = m;
+  for (let d = found; d >= 0; d--) {
+    let px = 0;
+    let py = 0;
+    if (d > 0) {
+      const t = trace[d];
+      const k = x - y;
+      const pk = k === -d || (k !== d && t[k + d] < t[k + d + 2]) ? k + 1 : k - 1;
+      px = t[pk + d + 1];
+      py = px - pk;
+    }
+    while (x > px && y > py) { x--; y--; out[s + x] = s + y; }
+    x = px;
+    y = py;
+  }
+  return out;
+}
+function merge3(baseT, localT, remoteT, free) {
+  const B = baseT.split('\n');
+  const Lo = localT.split('\n');
+  const R = remoteT.split('\n');
+  const mL = lcsMatch(B, Lo);
+  const mR = lcsMatch(B, R);
+  if (!mL || !mR) return null;
+  const fB = fmEnd(B);
+  const fL = fmEnd(Lo);
+  const fR = fmEnd(R);
+  const same = (x, y) => x.length === y.length && x.every((v, t) => v === y[t]);
+  const inFm = (from, to, f) => f > 0 && from >= 1 && to <= f;
+  const freeLine = (ln) => { const key = fmKey(ln); return !!key && !!free && free.has(key); };
+  const out = [];
+  let i = 0;
+  let j = 0;
+  let k = 0;
+  for (;;) {
+    let i2 = i;
+    while (i2 < B.length && (mL[i2] < 0 || mR[i2] < 0)) i2++; // next line of the base that both devices kept
+    const j2 = i2 < B.length ? mL[i2] : Lo.length;
+    const k2 = i2 < B.length ? mR[i2] : R.length;
+    if (i2 > i || j2 > j || k2 > k) {
+      const b = B.slice(i, i2);
+      const l = Lo.slice(j, j2);
+      const r = R.slice(k, k2);
+      if (same(l, b)) out.push(...r); // changed only on GitHub
+      else if (same(r, b) || same(l, r)) out.push(...l); // changed only here, or the same change on both
+      else if (inFm(i, i2, fB) && inFm(j, j2, fL) && inFm(k, k2, fR) && [...b, ...l, ...r].every(freeLine)) out.push(...r);
+      else return null; // both changed the same place
+    }
+    if (i2 >= B.length) break;
+    out.push(B[i2]);
+    i = i2 + 1;
+    j = j2 + 1;
+    k = k2 + 1;
+  }
+  return out.join('\n');
+}
+// The merged note (bytes), or null when it cannot be merged.
+function mergeNote(base, local, remote, free) {
+  if (!base || !local || !remote || Math.max(base.length, local.length, remote.length) > MERGE_MAX_BYTES) return null;
+  const bt = utf8Text(base);
+  const lt = utf8Text(local);
+  const rt = utf8Text(remote);
+  if (bt === null || lt === null || rt === null) return null;
+  const m = merge3(bt, lt, rt, free);
+  return m === null ? null : utf8(m);
+}
+// Two copies of a Markdown note that differ only in those fields.
+function onlyFieldsDiffer(rel, a, b, fields) {
+  if (!fields || !fields.size || !/\.md$/i.test(rel) || !a || !b) return false;
+  const x = withoutFields(a, fields);
+  return x !== null && x === withoutFields(b, fields);
+}
 const INLINE_MAX = 1024 * 1024;
 const BATCH_BYTES = 4 * 1024 * 1024;
 const BATCH_ENTRIES = 300;
@@ -1720,6 +1869,8 @@ function defaultSettings() {
     uiOpen: {}, // settings sections left unfolded on this device
     ctimes: {}, // path -> oldest known creation date (createdTime() gives it to templates)
     keepTimes: true, // keep the real modification date (when encrypting, decrypting and syncing)
+    conflictFreeFields: CONFLICT_FREE_DEFAULT, // 2.1.6: front matter fields that never cause a conflict (comma-separated)
+    conflictMode: 'merge', // 2.1.6: a note changed on two devices: 'merge' (automatically, if possible) | 'file' (conflict copy)
     lastOpenFiles: [],
     localEncrypt: false, // encrypt the notes on this device (off by default: plain .md files, like Obsidian)
     rememberKey: false, // remember the password on this device (only without local encryption)
@@ -2078,6 +2229,13 @@ class VaultLockPlugin extends Plugin {
     if (!['off', 'mobile', 'all'].includes(st.quickAccess)) st.quickAccess = 'mobile';
     const qm = Math.round(Number(st.quickSyncMinutes));
     st.quickSyncMinutes = qm >= 1 ? qm : 10;
+    if (typeof st.conflictFreeFields !== 'string') st.conflictFreeFields = CONFLICT_FREE_DEFAULT;
+    if (!['merge', 'file'].includes(st.conflictMode)) st.conflictMode = 'merge';
+  }
+
+  // 2.1.6: the front matter fields that never cause a conflict on this device.
+  conflictFree() {
+    return conflictFreeSet(this.settings.conflictFreeFields);
   }
 
   static parseFolders(text) {
@@ -6484,6 +6642,10 @@ class VaultLockPlugin extends Plugin {
       let downloaded = 0;
       let conflicts = 0;
       let dn = 0;
+      const free = this.conflictFree();
+      const fieldsOnly = []; // 2.1.6: changed on both sides, only in fields like "updated": GitHub's copy kept
+      const mergedNotes = []; // 2.1.6: changed on both sides in different places: merged
+      const canMerge = this.settings.conflictMode !== 'file';
       const suspicious = []; // [path, reason]: not applied
       const heal = new Set(); // ...and replaced on GitHub by this device's copy
       await runPool(toDownload, 4, async (d) => {
@@ -6507,24 +6669,52 @@ class VaultLockPlugin extends Plugin {
               try { rp = await this.decryptAny(blob); } catch (_) { rp = null; }
             }
             let same = false;
-            try { same = rp !== null && bytesEqual(rp, await this.localPlain(d.path)); } catch (_) { /* different */ }
+            let lp = null;
+            try { lp = await this.localPlain(d.path); same = rp !== null && bytesEqual(rp, lp); } catch (_) { /* different */ }
             if (same) { newBase[d.path] = { l: d.lsha, r: d.sha, e: encOf(d.path) }; unchangedP.push(d.path); return; }
             // On GitHub only the encryption changed (for example the key of a private folder), not the content: this device's version wins
             if (d.b && rp !== null && (await gitBlobSha(ghPad(await encryptBytes(this.keyFor(d.path) || this.keys, d.path, rp)))) === d.b.l) {
               toUpload.push(d.path);
               return;
             }
-            const alt = this.conflictName(d.path);
-            // the conflict copy keeps the date of the GitHub version
-            let meta = null;
-            const ce = oldIdx.get(d.path);
-            if (ce && rp !== null && idxMatch(ce, await gitBlobSha(ghPad(await encryptBytes(this.keyFor(d.path) || this.keys, d.path, rp))))) meta = { m: ce.m };
-            await this.writePulled(alt, blob, meta, d.path);
-            if (meta) pulledM.set(alt, meta.m);
-            conflicts++;
-            downloaded++;
-            toUpload.push(d.path, alt);
-            return;
+            // 2.1.6: "Automatically merge": the base is the copy both devices had at the last sync (still on GitHub)
+            let mg = null;
+            if (rp !== null && lp !== null && !onlyFieldsDiffer(d.path, rp, lp, free) && canMerge && d.b && d.b.r && /\.md$/i.test(d.path)) {
+              try {
+                const bb = await this.downloadBlob(R, d.b.r);
+                mg = mergeNote(isEncrypted(bb) ? await this.decryptAny(bb) : bb, lp, rp, free);
+              } catch (e) {
+                mg = null;
+                this.log(`"${d.path}" could not be merged: ${e && e.message}`);
+              }
+            }
+            if (rp !== null && onlyFieldsDiffer(d.path, rp, lp, free)) {
+              // 2.1.6: the two copies differ only in fields such as "updated" or "hash", which Linter and similar
+              // plugins rewrite on each device: not a conflict. The copy already on GitHub is kept (below, as a
+              // file changed only on GitHub).
+              fieldsOnly.push(d.path);
+            } else if (mg) {
+              mergedNotes.push(d.path);
+              if (!bytesEqual(mg, rp)) {
+                // the merge here, uploaded in this same sync (if it is GitHub's copy, it is downloaded below)
+                if (!bytesEqual(mg, lp)) await this.writePulled(d.path, await encryptBytes(this.keyFor(d.path) || this.keys, d.path, mg), null);
+                downloaded++;
+                toUpload.push(d.path);
+                return;
+              }
+            } else {
+              const alt = this.conflictName(d.path);
+              // the conflict copy keeps the date of the GitHub version
+              let meta = null;
+              const ce = oldIdx.get(d.path);
+              if (ce && rp !== null && idxMatch(ce, await gitBlobSha(ghPad(await encryptBytes(this.keyFor(d.path) || this.keys, d.path, rp))))) meta = { m: ce.m };
+              await this.writePulled(alt, blob, meta, d.path);
+              if (meta) pulledM.set(alt, meta.m);
+              conflicts++;
+              downloaded++;
+              toUpload.push(d.path, alt);
+              return;
+            }
           }
           const e = oldIdx.get(d.path);
           const l = await this.writePulled(d.target, blob, e);
@@ -6723,6 +6913,8 @@ class VaultLockPlugin extends Plugin {
       if (conflicts) {
         new Notice(`Vault Lock: ${conflicts} conflict(s). The GitHub version was saved as "… (conflict …)".`, 15000);
       }
+      for (const fp of fieldsOnly) this.log(`"${fp}" changed here and on another device only in fields that never cause a conflict (${this.settings.conflictFreeFields}): GitHub's copy kept`);
+      for (const fp of mergedNotes) this.log(`"${fp}" changed here and on another device: merged`);
       this.reportSuspicious(suspicious, heal.size);
       this.reportTamper(st.tamper, repaired);
       const waitingPriv = [...pending].filter((p) => this.isPrivate(p) && !damagedL.includes(p));
@@ -6746,6 +6938,8 @@ class VaultLockPlugin extends Plugin {
         deletedRemote: toDeleteRemote.length,
         deletedLocal: toDeleteLocal.length,
         conflicts,
+        fieldsOnly: fieldsOnly.length,
+        merged: mergedNotes.length,
         damaged: damagedL.length,
         restored,
       };
@@ -6762,12 +6956,27 @@ class VaultLockPlugin extends Plugin {
     }
     let removed = 0;
     let kept = 0;
+    const free = this.conflictFree();
     for (const rel of await this.listFiles()) {
       const m = rel.match(CONFLICT_RE);
       if (!m) continue;
       const orig = m[1] + (m[2] || '');
       try {
-        if ((await this.fsx.exists(orig)) && bytesEqual(await this.fsx.read(rel), await this.fsx.read(orig))) {
+        let gone = false;
+        if (await this.fsx.exists(orig)) {
+          const a = await this.fsx.read(rel);
+          const b = await this.fsx.read(orig);
+          gone = bytesEqual(a, b);
+          if (!gone) {
+            // 2.1.6: compared as text (each copy may be encrypted with its own path), and fields such as
+            // "updated" or "hash" do not count
+            let pa = null;
+            let pb = null;
+            try { pa = await this.localPlain(rel); pb = await this.localPlain(orig); } catch (_) { /* different */ }
+            gone = !!pa && !!pb && (bytesEqual(pa, pb) || onlyFieldsDiffer(orig, pa, pb, free));
+          }
+        }
+        if (gone) {
           await this.encryptBeforeRemoving(rel);
           await this.fsx.remove(rel);
           removed++;
@@ -6779,7 +6988,7 @@ class VaultLockPlugin extends Plugin {
       }
     }
     new Notice(
-      `Vault Lock: ${removed} identical conflict cop${removed === 1 ? 'y' : 'ies'} removed.` +
+      `Vault Lock: ${removed} conflict cop${removed === 1 ? 'y' : 'ies'} without real changes removed.` +
         (kept ? ` ${kept} with real changes kept: review them by hand.` : '') +
         (removed ? ' They will also be deleted on GitHub at the next sync.' : ''),
       15000
@@ -6894,6 +7103,7 @@ class VaultLockPlugin extends Plugin {
 
   syncSummary(r) {
     return `GitHub: ↑${r.uploaded} uploaded, ↓${r.downloaded} downloaded, ${r.deletedRemote + r.deletedLocal} deleted` +
+      (r.merged ? `, ${r.merged} merged (changed on two devices)` : '') +
       (r.conflicts ? `, ${r.conflicts} conflict(s)` : '') + (r.restored ? `, ${r.restored} damaged note(s) restored` : '') + '.';
   }
 
@@ -6973,6 +7183,7 @@ class VaultLockPlugin extends Plugin {
       const suspicious = [];
       let n = 0;
       let failed = 0;
+      const free = this.conflictFree();
       await runPool(entries, 4, async ([rel, sha]) => {
         n++;
         this.setBusyText(`Downloading ${n}/${entries.length}…`, n, entries.length);
@@ -6988,12 +7199,15 @@ class VaultLockPlugin extends Plugin {
           if (await this.fsx.exists(rel)) {
             const existing = await this.fsx.read(rel);
             let same = bytesEqual(existing, buf);
+            let fieldsOnlyHere = false;
             if (!same && remotePlain !== null) {
               let lp = existing;
               if (isEncrypted(existing)) {
                 try { lp = await decryptBuffer(keys, existing); } catch (_) { lp = null; }
               }
               same = lp !== null && bytesEqual(lp, remotePlain);
+              // 2.1.6: different only in fields such as "updated" or "hash": GitHub's copy, without a conflict copy
+              fieldsOnlyHere = !same && lp !== null && onlyFieldsDiffer(rel, lp, remotePlain, free);
             }
             if (same && !SPECIAL.has(rel) && remotePlain !== null) {
               // the same note was already here: it is not rewritten and keeps its date
@@ -7001,7 +7215,7 @@ class VaultLockPlugin extends Plugin {
               newBase[rel] = { l, r: sha, e: remoteEnc };
               return;
             }
-            if (!same && !SPECIAL.has(rel)) {
+            if (!same && !SPECIAL.has(rel) && !fieldsOnlyHere) {
               // the local version differs (or uses another key): keep it aside
               const alt = this.conflictName(rel);
               await this.fsx.rename(rel, alt);
@@ -10214,8 +10428,34 @@ class VaultLockSettingTab extends PluginSettingTab {
       this.sub(c, 'Sync now');
       this.row(c, 'Apply now', 'Same as the 🔄 button in the sidebar. ' + (g.lastSync ? 'Last sync: ' + new Date(g.lastSync).toLocaleString() + '.' : 'Not synced yet.'))
         .addButton((b) => b.setButtonText('Sync').onClick(async () => { await this.here(() => p.syncNowWithNotice()); this.display(); }));
+
+      this.sub(c, 'Conflicts');
+      this.row(
+        c,
+        'Conflict resolution',
+        'What to do when a note changed both on this device and on another one since they last synced. ' +
+          '"Automatically merge" combines the changes of both devices when they are in different parts of the note (line by line, against the last version both had); ' +
+          'if both changed the same lines, your version stays and GitHub\'s is saved as "(conflict …)". ' +
+          '"Create conflict file" always does the latter. Only Markdown notes are merged; other files always get a conflict copy.'
+      ).addDropdown((d) =>
+        d.addOption('merge', 'Automatically merge')
+          .addOption('file', 'Create conflict file')
+          .setValue(s.conflictMode || 'merge')
+          .onChange(async (v) => { s.conflictMode = v; await p.saveSettings(); })
+      );
+      this.row(
+        c,
+        'Fields that never cause a conflict',
+        'If a note changes on two devices and the two copies differ only in these front matter fields (for example the date and hash that Linter writes on each device), ' +
+          'it is not a conflict: the copy already on GitHub is kept and no "(conflict …)" copy is made. Separated by commas; empty = every difference is a conflict. ' +
+          `Default: ${CONFLICT_FREE_DEFAULT}.`
+      ).addText((t) =>
+        t.setPlaceholder(CONFLICT_FREE_DEFAULT)
+          .setValue(s.conflictFreeFields)
+          .onChange(async (v) => { s.conflictFreeFields = v; await p.saveSettings(); })
+      );
       if (unlocked) {
-        this.row(c, 'Remove identical conflict copies', 'Deletes "(conflict …)" files whose content is the same as the original note. Keeps the ones with real changes.')
+        this.row(c, 'Remove identical conflict copies', 'Deletes "(conflict …)" files whose content is the same as the original note, or that differ only in the fields above. Keeps the ones with real changes.')
           .addButton((b) => b.setButtonText('Clean up').onClick(() => p.cleanConflictCopies()));
       }
     }
@@ -10426,4 +10666,5 @@ module.exports._internals = {
   obsidianAtLeast, sizeText,
   manifestPlain, readManifestPlain, isZippedList, canDeflate, canInflate, LIST_FORMAT_ZIP, LIST_MAX,
   zlibDeflate, zlibInflate, setForceZStreams: (v) => { FORCE_ZSTREAMS = !!v; },
+  withoutFields, onlyFieldsDiffer, conflictFreeSet, CONFLICT_FREE_DEFAULT, merge3, mergeNote, lcsMatch, fmKey, fmEnd, MERGE_MAX_EDITS,
 };

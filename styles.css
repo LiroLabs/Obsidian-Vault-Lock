@@ -403,3 +403,52 @@ body.is-mobile .vault-lock-loadbar {
   padding: 12px 16px;
   font-size: 1.05em;
 }
+
+/* 2.1.4: Storage usage, under the status: one row per folder on GitHub (one grid, so the bars line up) */
+.vault-lock-storage-list {
+  display: grid;
+  grid-template-columns: minmax(6em, max-content) minmax(3em, 1fr) max-content;
+  column-gap: 12px;
+  row-gap: 6px;
+  align-items: center;
+  margin: 0 0 0.9em;
+  padding-left: 1.5em;
+  border-left: 2px solid var(--background-modifier-border);
+  font-size: var(--font-ui-small);
+}
+.vault-lock-storage-row {
+  display: contents;
+}
+.vault-lock-storage-name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.vault-lock-storage-row.is-extra .vault-lock-storage-name {
+  color: var(--text-muted);
+}
+.vault-lock-storage-bar {
+  height: 6px;
+  border-radius: 3px;
+  background: var(--background-modifier-border);
+  overflow: hidden;
+}
+.vault-lock-storage-fill {
+  height: 100%;
+  border-radius: 3px;
+  background: var(--interactive-accent);
+}
+.vault-lock-storage-row.is-extra .vault-lock-storage-fill {
+  background: var(--text-faint);
+}
+.vault-lock-storage-size {
+  color: var(--text-muted);
+  white-space: nowrap;
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+body.is-phone .vault-lock-storage-list {
+  grid-template-columns: minmax(5em, 1fr) minmax(2.5em, 0.8fr) max-content;
+  column-gap: 8px;
+}

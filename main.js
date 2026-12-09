@@ -45,6 +45,17 @@
 const obsidian = require('obsidian');
 const { Plugin, PluginSettingTab, Setting, Notice, Modal, TFile, requestUrl, Platform } = obsidian;
 
+// 2.1.4: whether this Obsidian is at least version v (e.g. '1.11.7'); unknown = no.
+function obsidianAtLeast(v) {
+  const have = String(obsidian.apiVersion || '').split('.').map((x) => parseInt(x, 10) || 0);
+  if (!obsidian.apiVersion) return false;
+  const want = v.split('.').map((x) => parseInt(x, 10) || 0);
+  for (let i = 0; i < Math.max(have.length, want.length); i++) {
+    if ((have[i] || 0) !== (want[i] || 0)) return (have[i] || 0) > (want[i] || 0);
+  }
+  return true;
+}
+
 // 🔒 button icon: closed = encrypted on this device, open = decrypted (icon names vary between versions).
 function setLockIcon(el, closed) {
   const set = obsidian.setIcon;
@@ -83,7 +94,7 @@ const KDF_ARGON2ID_PRIVATE = 3; // private folders: same password and salt, othe
 const PRIVATE_AD = 'vault-lock:private-folders';
 const PRIVATE_VERIFIER_PATH = '__private_verifier__';
 const ARGON2_DEFAULT = { m: 65536, t: 3, p: 1 }; // 64 MiB, 3 passes (RFC 9106, second recommended option)
-const ARGON2_LIMITS = { mMin: 8, mMax: 1048576, tMax: 10, pMax: 8 }; // accepted when reading a file
+const ARGON2_LIMITS = { mMin: 8, mMax: 262144, tMax: 6, pMax: 8 }; // accepted when reading a file (2.1.5: at most 256 MiB and 6 passes; before, 1 GiB and 10)
 const MAX_EXTRA_KEYS = 4; // other keys (older passwords) derived at most while decrypting
 const OTHER_KEY = 'encrypted with another key (password changed on another device? use "Reconnect to GitHub")';
 const TMP_EXT = '.vaultlock-tmp';
@@ -159,7 +170,8 @@ const SYNC_IDLE_MIN = 10; // "Sync after X minutes of inactivity": minimum (fewe
 const SELF_WRITE_MS = 3000; // a change Obsidian reports this soon after the plugin wrote the file is the plugin's own
 const CLOSE_ASK_S = 15; // close window: seconds before "Save and close" applies by itself
 const CLOSE_SETTLE_MS = 1500; // the window closes at least this long after the plugin's work on close began
-const DEVICE_FIELDS = ['name', 'notOn', 'notOnDone', 'onlyOn', 'removed']; // device table: each with its own time (field + 'T')
+const DEVICE_FIELDS = ['name', 'notOn', 'notOnDone', 'onlyOn', 'removed', 'reads']; // device table: each with its own time (field + 'T')
+// reads (2.1.5): the newest file list format that device reads (0 = before 2.1.5: format 3). See listZipOk.
 const DEVICE_NAME_MAX = 40;
 const RULE_SYNC_DELAY = 4000; // after changing folder rules in the settings, sync this much later
 const QUESTIONS_DELAY = 1500; // after the vault opens, the waiting questions appear this much later
@@ -860,6 +872,100 @@ function filesText(files) {
     const e = files.get(n);
     return [n, e.p, e.s, e.m || 0, e.h || '', e.c || 0];
   }));
+}
+
+// ---- 2.1.5: compressed file list (list format 4) ----
+// Format 3 (2.0 to 2.1.4): the JSON above, as it is. Format 4: LIST_ZMARK + zlib (RFC 1950) of the JSON
+// { v: 4, repo, seq, cfg, f: [[path, sha, mtime, hash, ctime] or [path, sha], ...] }, sorted by path and without
+// the names on GitHub: every reader computes them from the paths with the key (it already checked them that
+// way). On GitHub it takes about 70 % less, and a list is written on every sync with changes. It is written
+// only when every device in the table reads it (device field "reads"); otherwise format 3, which every
+// version reads. Compressing before encrypting costs nothing in security here: the list is authenticated and
+// only your devices write it; an attack of the CRIME kind would need someone who reads your private repository
+// to get many names of their choosing into the list and compare its sizes, which the padding also blurs.
+const LIST_FORMAT_ZIP = 4;
+const LIST_ZMARK = new Uint8Array([0, 86, 76, 90]); // "\0VLZ": a JSON text never starts with a NUL
+const LIST_MAX = 64 * 1024 * 1024; // a list larger than this once decompressed is refused (broken or hostile)
+let FORCE_ZSTREAMS = false; // tests: use CompressionStream as on phones, also on a computer
+
+function nodeZlib() {
+  if (FORCE_ZSTREAMS || !Platform.isDesktopApp) return null;
+  try { return require('zlib'); } catch (_) { return null; }
+}
+function canDeflate() { return !!nodeZlib() || typeof CompressionStream === 'function'; }
+function canInflate() { return !!nodeZlib() || typeof DecompressionStream === 'function'; }
+
+async function zlibDeflate(bytes) {
+  const z = nodeZlib();
+  if (z) return new Uint8Array(z.deflateSync(bytes, { level: 9 }));
+  const s = new Blob([bytes]).stream().pipeThrough(new CompressionStream('deflate'));
+  return new Uint8Array(await new Response(s).arrayBuffer());
+}
+
+async function zlibInflate(bytes, max) {
+  const z = nodeZlib();
+  if (z) {
+    try { return new Uint8Array(z.inflateSync(bytes, { maxOutputLength: max })); } catch (_) { throw new Error('file list not readable'); }
+  }
+  const reader = new Blob([bytes]).stream().pipeThrough(new DecompressionStream('deflate')).getReader();
+  const parts = [];
+  let n = 0;
+  for (;;) {
+    let r;
+    try { r = await reader.read(); } catch (_) { throw new Error('file list not readable'); }
+    const { done, value } = r;
+    if (done) break;
+    n += value.length;
+    if (n > max) {
+      try { await reader.cancel(); } catch (_) { /* ignore */ }
+      throw new Error('file list not readable');
+    }
+    parts.push(value);
+  }
+  const out = new Uint8Array(n);
+  let o = 0;
+  for (const p of parts) { out.set(p, o); o += p.length; }
+  return out;
+}
+
+function isZippedList(plain) {
+  return !!plain && plain.length >= LIST_ZMARK.length && LIST_ZMARK.every((b, i) => plain[i] === b);
+}
+
+// The plaintext of the file list: format 4 (compressed) or 3.
+async function manifestPlain(repo, seq, cfg, files, zip) {
+  if (!zip) return utf8(manifestText(repo, seq, cfg, files));
+  const f = [...files.values()]
+    .sort((a, b) => (a.p < b.p ? -1 : a.p > b.p ? 1 : 0))
+    .map((e) => (e.m > 0 && e.h ? (e.c > 0 ? [e.p, e.s, e.m, e.h, e.c] : [e.p, e.s, e.m, e.h]) : [e.p, e.s]));
+  const z = await zlibDeflate(utf8(JSON.stringify({ v: LIST_FORMAT_ZIP, repo, seq, cfg, f })));
+  const out = new Uint8Array(LIST_ZMARK.length + z.length);
+  out.set(LIST_ZMARK, 0);
+  out.set(z, LIST_ZMARK.length);
+  return out;
+}
+
+// The file list from its decrypted bytes, in either format, as parseManifest gives it (files by name on GitHub;
+// zip = it was format 4). nameOf(path) gives a name on GitHub. Throws on anything malformed.
+async function readManifestPlain(plain, nameOf) {
+  if (!isZippedList(plain)) return parseManifest(JSON.parse(fromUtf8(plain)));
+  if (!canInflate()) {
+    const e = new Error('This device cannot read the compressed file list (on iPhone or iPad it needs iOS 16.4 or later).');
+    e.cannotInflate = true;
+    throw e;
+  }
+  const j = JSON.parse(fromUtf8(await zlibInflate(plain.subarray(LIST_ZMARK.length), LIST_MAX)));
+  if (!j || j.v !== LIST_FORMAT_ZIP || !Array.isArray(j.f)) throw new Error('invalid file list');
+  const f = Object.create(null);
+  for (const e of j.f) {
+    if (!Array.isArray(e) || typeof e[0] !== 'string' || !e[0]) throw new Error('invalid file list entry');
+    const n = await nameOf(e[0]);
+    if (f[n]) throw new Error('a file appears twice in the file list');
+    f[n] = e;
+  }
+  const m = parseManifest({ v: REPO_FORMAT, repo: j.repo, seq: j.seq, cfg: j.cfg, f });
+  m.zip = true;
+  return m;
 }
 
 function securityError(why) {
@@ -1658,6 +1764,7 @@ function defaultSettings() {
       tableRows: [], // extra rows (subfolders) of the devices table
       privateFolders: [], // private folders (repository setting): kept encrypted on every device
       cfgT: 0, // date of the last change to those settings
+      storage: null, // 2.1.4: the last "Storage usage" measurement (sizes on GitHub, by folder)
       repoFormat: REPO_FORMAT, // 2.0: these settings are for the format 3 repositories
       syncedRepo: null, // "owner/repo@branch" of the last sync (the sync history belongs to it)
       repoId: null, // id of the repository's history (in its file list)
@@ -1916,6 +2023,11 @@ class VaultLockPlugin extends Plugin {
       const gg = this.settings.github;
       for (const k of ['notOnConfirmed', 'onlyOnDone', 'othersOnlyDone', 'allowedNew', 'heldNew', 'remoteFolders', 'tableRows']) {
         if (!Array.isArray(gg[k])) gg[k] = [];
+      }
+      // 2.1.4: a vault downloaded with "Download vault from GitHub" up to 2.1.3 did not keep GitHub's folders, so
+      // the devices table showed only the folders of some rule until the next sync. The files synced say which.
+      if (!gg.remoteFolders.length && gg.lastSync && Object.keys(gg.syncedShas || {}).length) {
+        gg.remoteFolders = VaultLockPlugin.rootsOf(Object.keys(gg.syncedShas));
       }
       gg.devices = VaultLockPlugin.cleanDevices(gg.devices);
       // This device's id is never dropped here, even if its entry is not in the local copy of the table:
@@ -4443,6 +4555,8 @@ class VaultLockPlugin extends Plugin {
     const branch = (g.branch || 'main').trim();
     const st = await this.readRemoteOrGone(R, branch);
     const man = st.manifest;
+    // 2.1.5: the devices table on GitHub too (a device that joined since the sync counts for listZipOk, and stays)
+    if (st.rcfg) g.devices = VaultLockPlugin.mergeDevices(g.devices || {}, st.rcfg.devices || {});
     const base = g.syncedShas || {};
     const pick = (pp) => (keyIdOf(pp) === oldK.id ? oldK : oldPK && keyIdOf(pp) === oldPK.id ? oldPK : null);
     const files = new Map();
@@ -4532,7 +4646,7 @@ class VaultLockPlugin extends Plugin {
     const got = new Map((fin.tree || []).filter((t) => t.type === 'blob').map((t) => [t.path, t.sha]));
     for (const [nm, e] of files) if (got.get(nm) !== e.s) throw new Error(`GitHub stored ${e.p} differently than expected`);
     const repoId = hex(randomBytes(16));
-    const enc = ghPad(await encryptBytes(newK, MANIFEST_FILE, utf8(manifestText(repoId, 1, this.cfgForManifest(), files))));
+    const enc = ghPad(await encryptBytes(newK, MANIFEST_FILE, await manifestPlain(repoId, 1, this.cfgForManifest(), files, this.listZipOk())));
     const t2 = await this.ghOk('POST', `${R}/git/trees`, cur ? { base_tree: cur, tree: [await this.manifestEntry(R, enc)] } : { tree: [await this.manifestEntry(R, enc)] });
     const nc = await this.ghOk('POST', `${R}/git/commits`, { message: this.commitMessage(), tree: t2.sha, parents: st.headSha ? [st.headSha] : [] });
     const bp = branch.split('/').map(encodeURIComponent).join('/');
@@ -4630,6 +4744,11 @@ class VaultLockPlugin extends Plugin {
     box.createEl('p', { cls: info ? 'vault-lock-info' : 'vault-lock-error', text: msg || '' });
     const btns = box.createDiv({ cls: 'vault-lock-buttons' });
     const ok = btns.createEl('button', { cls: 'mod-cta', text: 'Unlock' });
+    if (!this.isMobileLike && !this.askingKey) {
+      // 2.1.4: Obsidian opens the last vault used; from here you can still go to another one
+      const other = btns.createEl('button', { text: 'Open another vault' });
+      other.addEventListener('click', () => this.openVaultManager());
+    }
     if (!this.isMobileLike) {
       const close = btns.createEl('button', { text: 'Close Obsidian' });
       close.addEventListener('click', () => window.close());
@@ -5200,7 +5319,7 @@ class VaultLockPlugin extends Plugin {
         const mj = await contentAt(MANIFEST_FILE, ref);
         if (mj) {
           const mb = mj.encoding === 'base64' && mj.content ? fromB64(mj.content) : await this.downloadBlob(R, mj.sha);
-          const e = parseManifest(JSON.parse(fromUtf8(await this.decryptRemoteInternal(MANIFEST_FILE, mb)))).files.get(name);
+          const e = (await readManifestPlain(await this.decryptRemoteInternal(MANIFEST_FILE, mb), (p) => this.remoteName(p))).files.get(name);
           if (e && e.m > 0 && e.h) meta = { m: e.m, h: e.h, c: e.c };
         }
       } catch (e) { this.log(`dates of the version of ${rel} not read: ${e.message}`); }
@@ -5717,6 +5836,8 @@ class VaultLockPlugin extends Plugin {
   // Vault Lock) are listed whole, so they are still reported. Same shape as a recursive listing.
   async listVaultTree(R, treeSha, opts = {}) {
     const out = [];
+    // 2.1.4: what settings/ takes on GitHub, from the listing already made to find its index (no extra request)
+    const settings = { bytes: 0, files: 0 };
     const root = await this.ghOk('GET', `${R}/git/trees/${treeSha}`);
     if (root.truncated) throw new Error('The repository tree is too large to list.');
     for (const t of root.tree || []) {
@@ -5724,6 +5845,11 @@ class VaultLockPlugin extends Plugin {
       if (t.path === SETTINGS_DIR) {
         if (!opts.settingsIndex) continue;
         const sub = await this.ghOk('GET', `${R}/git/trees/${t.sha}`);
+        for (const x of sub.tree || []) {
+          if (x.type !== 'blob') continue;
+          settings.bytes += Number(x.size) || 0;
+          if (SETTINGS_NAME_RE.test(SETTINGS_DIR + '/' + x.path)) settings.files++;
+        }
         const ix = (sub.tree || []).find((x) => x.type === 'blob' && SETTINGS_DIR + '/' + x.path === SETTINGS_INDEX);
         if (ix) out.push({ ...ix, path: SETTINGS_INDEX });
         continue;
@@ -5734,7 +5860,7 @@ class VaultLockPlugin extends Plugin {
       if (sub.truncated) throw new Error('The repository tree is too large to list.');
       for (const x of sub.tree || []) out.push({ ...x, path: t.path + '/' + x.path });
     }
-    return { tree: out, truncated: false };
+    return { tree: out, truncated: false, settings };
   }
 
   // Reads the repository: branch, tree and file list. opts.keys: the key of the file list (default: the
@@ -5747,20 +5873,24 @@ class VaultLockPlugin extends Plugin {
       headSha, baseTree: null, hasInit: false, tree: new Map(), other: [], manifestSha: null, manifestBlob: null,
       manifest: null, remote: new Map(), idx: new Map(), rcfg: null, names: new Map(), ignored: [], tamper: [],
       settingsIndexSha: null,
+      // 2.1.4: sizes on GitHub, as the listing gives them (Storage usage)
+      sizes: new Map(), ownBytes: 0, otherBytes: 0, settingsSize: { bytes: 0, files: 0 },
     };
     if (!headSha) return st;
     const commit = await this.ghOk('GET', `${R}/git/commits/${headSha}`);
     st.baseTree = commit.tree.sha;
     const treeRes = await this.listVaultTree(R, st.baseTree, { settingsIndex: true });
+    if (treeRes.settings) st.settingsSize = treeRes.settings;
     for (const t of treeRes.tree || []) {
       if (t.type !== 'blob') continue;
-      if (t.path === INIT_FILE) st.hasInit = true;
-      else if (t.path === MANIFEST_FILE) st.manifestSha = t.sha;
-      else if (NAME_RE.test(t.path)) st.tree.set(t.path, t.sha);
+      const size = Number(t.size) || 0;
+      if (t.path === INIT_FILE) { st.hasInit = true; st.ownBytes += size; }
+      else if (t.path === MANIFEST_FILE) { st.manifestSha = t.sha; st.ownBytes += size; }
+      else if (NAME_RE.test(t.path)) { st.tree.set(t.path, t.sha); st.sizes.set(t.path, size); }
       // the copy of Obsidian's settings (2.1) has a file list of its own: the sync leaves it as it is
       else if (t.path === SETTINGS_INDEX) st.settingsIndexSha = t.sha;
       else if (SETTINGS_NAME_RE.test(t.path)) continue;
-      else st.other.push(t.path);
+      else { st.other.push(t.path); st.otherBytes += size; }
     }
     if (!st.manifestSha) {
       if (st.tree.size || st.other.length) {
@@ -5794,15 +5924,16 @@ class VaultLockPlugin extends Plugin {
       e.otherKey = true;
       throw e;
     }
+    const nameOf = keys === this.keys ? (p) => this.remoteName(p) : (p) => remoteNameOf(keys, p);
     let m;
     try {
       const plain = await decryptParsed(keys, parsed);
       if (!(await pathTagOk(keys, MANIFEST_FILE, parsed, plain))) throw new Error('path');
-      m = parseManifest(JSON.parse(fromUtf8(plain)));
-    } catch (_) {
+      m = await readManifestPlain(plain, nameOf); // 2.1.5: format 3 or 4 (compressed)
+    } catch (e) {
+      if (e && e.cannotInflate) throw e;
       throw securityError('the file list on GitHub did not pass the security check (it was modified)');
     }
-    const nameOf = keys === this.keys ? (p) => this.remoteName(p) : (p) => remoteNameOf(keys, p);
     // case-insensitive file systems (Windows, macOS): two names that differ only in capitals would overwrite each other
     const ci = this.fsx && this.fsx.isNode && typeof process !== 'undefined' && (process.platform === 'win32' || process.platform === 'darwin');
     const folded = new Set();
@@ -6057,7 +6188,9 @@ class VaultLockPlugin extends Plugin {
     }
     if (!g.cfgT) g.cfgT = Date.now();
     const repoId = hex(randomBytes(16));
-    const enc = ghPad(await encryptBytes(this.keys, MANIFEST_FILE, utf8(manifestText(repoId, 1, this.cfgForManifest(), files))));
+    // 2.1.5: format 3 here (the devices of the previous repository may not all be in the table); the next sync
+    // with changes compresses it if every device reads it
+    const enc = ghPad(await encryptBytes(this.keys, MANIFEST_FILE, await manifestPlain(repoId, 1, this.cfgForManifest(), files, false)));
     const t2 = await this.ghOk('POST', `${R}/git/trees`, { base_tree: cur, tree: [await this.manifestEntry(R, enc)] });
     const nc = await this.ghOk('POST', `${R}/git/commits`, { message: this.commitMessage(), tree: t2.sha, parents: st.headSha ? [st.headSha] : [] });
     const bp = branch.split('/').map(encodeURIComponent).join('/');
@@ -6183,6 +6316,8 @@ class VaultLockPlugin extends Plugin {
         const rdev = (rcfg && rcfg.devices) || {};
         const merged = VaultLockPlugin.mergeDevices(g.devices || {}, rdev);
         g.devices = merged;
+        // 2.1.5: this device reads the compressed file list, and says so in the table (see listZipOk)
+        this.announceListFormat();
         if (VaultLockPlugin.devicesKey(merged) !== VaultLockPlugin.devicesKey(rdev)) pushCfg = true;
         const meNow = g.deviceId && merged[g.deviceId] && !merged[g.deviceId].removed ? merged[g.deviceId] : null;
         const twin = meNow && Object.entries(merged).find(([id, e]) => id !== g.deviceId && !e.removed && e.name.toLowerCase() === meNow.name.toLowerCase());
@@ -6544,7 +6679,8 @@ class VaultLockPlugin extends Plugin {
         say('Creating commit…');
         const repoId = man ? man.repo : hex(randomBytes(16));
         const seq = (man ? man.seq : 0) + 1;
-        const enc = ghPad(await encryptBytes(this.keys, MANIFEST_FILE, utf8(manifestText(repoId, seq, cfgOut, listed))));
+        const zipList = this.listZipOk(); // 2.1.5: compressed when every device reads it
+        const enc = ghPad(await encryptBytes(this.keys, MANIFEST_FILE, await manifestPlain(repoId, seq, cfgOut, listed, zipList)));
         const t2 = await this.ghOk('POST', `${R}/git/trees`, cur ? { base_tree: cur, tree: [await this.manifestEntry(R, enc)] } : { tree: [await this.manifestEntry(R, enc)] });
         const nc = await this.ghOk('POST', `${R}/git/commits`, { message: this.commitMessage(), tree: t2.sha, parents: headSha ? [headSha] : [] });
         const r = await this.gh('PATCH', `${R}/git/refs/heads/${branchPath}`, { sha: nc.sha, force: false });
@@ -6811,6 +6947,8 @@ class VaultLockPlugin extends Plugin {
         keys = await newKeys(pw);
       }
       this.reportIgnored(st.ignored);
+      // 2.1.4: every file on GitHub, before this device's rules leave some out (for the devices table)
+      const remoteAllPaths = [...st.remote.keys()];
       const remote = st.remote;
       for (const p of [...remote.keys()]) if (this.isSyncExcluded(p)) remote.delete(p);
 
@@ -6883,6 +7021,10 @@ class VaultLockPlugin extends Plugin {
       g.syncedShas = newBase;
       g.lastCommit = headSha;
       g.lastSync = new Date().toISOString();
+      // 2.1.4: the first-level folders on GitHub, as a sync keeps them. Up to 2.1.3 they were not kept here,
+      // and the devices table showed only the folders of some rule until the next sync.
+      g.remoteFolders = VaultLockPlugin.rootsOf(remoteAllPaths);
+      g.allowedNew = (g.allowedNew || []).filter((r) => !listHas(g.remoteFolders, r));
       g.repoId = st.manifest ? st.manifest.repo : null;
       g.repoSeq = st.manifest ? st.manifest.seq : 0;
       g.manifestSha = st.manifest ? st.manifestSha : null;
@@ -6968,7 +7110,10 @@ class VaultLockPlugin extends Plugin {
 
   static newDeviceEntry(name) {
     const t = Date.now();
-    return { name, nameT: t, notOn: [], notOnT: t, notOnDone: [], notOnDoneT: t, onlyOn: [], onlyOnT: t, removed: false, removedT: 0 };
+    return {
+      name, nameT: t, notOn: [], notOnT: t, notOnDone: [], notOnDoneT: t, onlyOn: [], onlyOnT: t, removed: false, removedT: 0,
+      reads: canInflate() ? LIST_FORMAT_ZIP : 0, readsT: t, // 2.1.5: only this device's own entry is made here
+    };
   }
 
   // Table read from GitHub: only well-formed entries.
@@ -6990,6 +7135,8 @@ class VaultLockPlugin extends Plugin {
         onlyOnT: num(e.onlyOnT),
         removed: !!e.removed,
         removedT: num(e.removedT),
+        reads: num(e.reads), // 2.1.5 (versions before keep no such field: 0)
+        readsT: num(e.readsT),
       };
     }
     return out;
@@ -6997,17 +7144,22 @@ class VaultLockPlugin extends Plugin {
 
   static mergeDevices(a, b) {
     const out = {};
-    const copy = (x) => JSON.parse(JSON.stringify(x));
+    const copy = (x) => (x === undefined ? undefined : JSON.parse(JSON.stringify(x)));
     for (const id of new Set([...Object.keys(a || {}), ...Object.keys(b || {})])) {
       const x = (a || {})[id];
       const y = (b || {})[id];
-      if (!x || !y) { out[id] = copy(x || y); continue; }
+      if (!x || !y) {
+        out[id] = copy(x || y);
+        if (typeof out[id].reads !== 'number') out[id].reads = 0; // 2.1.5: an entry from before has none
+        continue;
+      }
       const e = {};
       for (const f of DEVICE_FIELDS) {
         const src = (y[f + 'T'] || 0) > (x[f + 'T'] || 0) ? y : x;
         e[f] = copy(src[f]);
         e[f + 'T'] = src[f + 'T'] || 0;
       }
+      if (typeof e.reads !== 'number') e.reads = 0; // 2.1.5: an entry from before has none
       out[id] = e;
     }
     return out;
@@ -7017,7 +7169,7 @@ class VaultLockPlugin extends Plugin {
   static devicesKey(d) {
     return JSON.stringify(Object.keys(d || {}).sort().map((id) => {
       const e = d[id];
-      return [id, ...DEVICE_FIELDS.map((f) => [Array.isArray(e[f]) ? [...e[f]].sort() : e[f], e[f + 'T'] || 0])];
+      return [id, ...DEVICE_FIELDS.map((f) => [Array.isArray(e[f]) ? [...e[f]].sort() : f === 'reads' ? Number(e[f]) || 0 : e[f], e[f + 'T'] || 0])];
     }));
   }
 
@@ -7790,6 +7942,105 @@ class VaultLockPlugin extends Plugin {
     if (!st.headSha || !st.manifest) return; // empty repository: nothing yet
     g.remoteFolders = VaultLockPlugin.rootsOf([...st.remote.keys()]);
     if (st.rcfg) g.devices = VaultLockPlugin.mergeDevices(g.devices || {}, st.rcfg.devices || {});
+  }
+
+  // 2.1.4: Storage usage. What the repository takes on GitHub now (its files as GitHub stores them,
+  // encrypted), by first-level folder, plus the copy of Obsidian's settings and Vault Lock's own files,
+  // and the whole repository with its history as GitHub reports it (GitHub recalculates that figure from
+  // time to time). Only reads: nothing is written to GitHub. Needs the vault key to read the file list
+  // (the names on GitHub are hidden). Kept in data.json (github.storage) and shown under Status.
+  async measureStorage() {
+    if (this._measuring) return this._measuring;
+    const run = async () => {
+      const g = this.settings.github;
+      if (!this.canSync()) throw new Error('Sync with GitHub is not set up on this device.');
+      if (!(this.status === 'unlocked' && this.keys)) throw new Error('Unlock the vault to measure.');
+      const R = this.repoPath();
+      const st = await this.readRemote(R, (g.branch || 'main').trim(), { noCreate: true });
+      const folders = new Map();
+      const top = { bytes: 0, files: 0 };
+      const other = { bytes: st.otherBytes || 0, files: (st.other || []).length };
+      const listed = new Set();
+      for (const [path, name] of st.names) {
+        listed.add(name);
+        if (!st.sizes.has(name)) continue; // in the list but missing on GitHub (the sync reports it)
+        const b = st.sizes.get(name);
+        const i = path.indexOf('/');
+        if (i <= 0) { top.bytes += b; top.files++; continue; }
+        const r = path.slice(0, i);
+        let f = folders.get(r.toLowerCase());
+        if (!f) folders.set(r.toLowerCase(), (f = { name: r, bytes: 0, files: 0 }));
+        f.bytes += b;
+        f.files++;
+      }
+      // files under f/ that the list does not know (added on GitHub by hand): counted apart
+      for (const [name, b] of st.sizes) if (!listed.has(name)) { other.bytes += b; other.files++; }
+      const settings = { bytes: (st.settingsSize && st.settingsSize.bytes) || 0, files: (st.settingsSize && st.settingsSize.files) || 0 };
+      const list = [...folders.values()].sort((a, b) => b.bytes - a.bytes || a.name.localeCompare(b.name));
+      const total = list.reduce((n, f) => n + f.bytes, 0) + top.bytes + settings.bytes + (st.ownBytes || 0) + other.bytes;
+      const files = list.reduce((n, f) => n + f.files, 0) + top.files + settings.files + other.files;
+      let history = null;
+      try {
+        const info = await this.ghOk('GET', R);
+        if (info && Number.isFinite(info.size) && info.size > 0) history = info.size * 1024; // GitHub gives KB
+      } catch (e) { this.log('repository size not read: ' + e.message); }
+      // listZip (2.1.5): the file list on GitHub is compressed (format 4)
+      const m = { t: new Date().toISOString(), repo: this.repoIdent(), total, files, folders: list, top, settings, own: st.ownBytes || 0, other, history, listZip: !!(st.manifest && st.manifest.zip) };
+      g.storage = m;
+      // the folders on GitHub, read just now: the devices table shows them too
+      const before = (g.remoteFolders || []).join('\n');
+      if (st.headSha && st.manifest) {
+        g.remoteFolders = VaultLockPlugin.rootsOf([...st.remote.keys()]);
+        g.allowedNew = (g.allowedNew || []).filter((r) => !listHas(g.remoteFolders, r));
+      }
+      // the devices table too (who reads the compressed list, 2.1.5), as "Devices connected to GitHub" does
+      if (st.rcfg) g.devices = VaultLockPlugin.mergeDevices(g.devices || {}, st.rcfg.devices || {});
+      await this.saveSettings();
+      this.log(`storage on GitHub: ${sizeText(total)} in ${files} file(s)${history ? `, repository with history about ${sizeText(history)}` : ''}`);
+      return { m, foldersChanged: before !== (g.remoteFolders || []).join('\n') };
+    };
+    this._measuring = run().finally(() => { this._measuring = null; });
+    return this._measuring;
+  }
+
+  // 2.1.5: this device's entry in the devices table says which file list format it reads. A device on 2.1.5
+  // or later that can decompress says 4; older versions say nothing (0). Returns whether it changed.
+  announceListFormat() {
+    const g = this.settings.github;
+    const me = g.deviceId && (g.devices || {})[g.deviceId];
+    if (!me || me.removed || !canInflate() || (Number(me.reads) || 0) >= LIST_FORMAT_ZIP) return false;
+    me.reads = LIST_FORMAT_ZIP;
+    me.readsT = Math.max(Date.now(), (me.readsT || 0) + 1);
+    return true;
+  }
+
+  // 2.1.5: the file list is written compressed (format 4) only when this device can compress it and every
+  // device in the table has said it reads it; otherwise in format 3, which every version reads. A device still
+  // on 2.1.4 or earlier would not read a compressed list: nothing changes until it is updated and syncs.
+  listZipOk() {
+    if (!canDeflate()) return false;
+    const devs = this.activeDevices();
+    return devs.length > 0 && devs.every(([, e]) => (Number(e.reads) || 0) >= LIST_FORMAT_ZIP);
+  }
+
+  // The devices that keep the list uncompressed (they did not say they read format 4), by name.
+  listZipWaiting() {
+    return this.activeDevices().filter(([, e]) => (Number(e.reads) || 0) < LIST_FORMAT_ZIP).map(([, e]) => e.name);
+  }
+
+  // The last measurement, if it belongs to the repository set up now.
+  storageInfo() {
+    const m = this.settings.github.storage;
+    return m && typeof m === 'object' && m.repo === this.repoIdent() && Array.isArray(m.folders) ? m : null;
+  }
+
+  // A new measurement is worth it: none yet, older than the last sync, or older than a day.
+  storageStale() {
+    const m = this.storageInfo();
+    if (!m) return true;
+    const t = Date.parse(m.t) || 0;
+    const last = Date.parse(this.settings.github.lastSync || '') || 0;
+    return t < last || Date.now() - t > 24 * 3600 * 1000;
   }
 
   // The questions that wait for you: the name of this device, "Not on this device" set from another
@@ -8639,6 +8890,24 @@ class VaultLockPlugin extends Plugin {
     try { window.location.reload(); } catch (_) { /* ignore */ }
   }
 
+  // 2.1.4: "Open another vault" on the lock screen (desktop). Obsidian's vault manager opens in a window of its
+  // own, as with "Manage vaults": the vault you pick opens in a new window. This vault stays as it is, locked
+  // under the lock screen, until you close its window ("Close Obsidian") or unlock it.
+  openVaultManager() {
+    this.log('lock screen: "Open another vault"');
+    if (obsidianAtLeast('1.11.7')) {
+      try {
+        window.open('obsidian://choose-vault'); // Obsidian URI: opens the vault manager
+        return;
+      } catch (e) { console.error('[Vault Lock] obsidian://choose-vault', e); }
+    }
+    try {
+      const c = this.app.commands;
+      if (c && typeof c.executeCommandById === 'function' && c.executeCommandById('app:open-vault')) return;
+    } catch (e) { console.error('[Vault Lock] app:open-vault', e); }
+    new Notice('Vault Lock: Obsidian did not open its list of vaults. Click "Close Obsidian" and open the other vault from Obsidian\'s start screen.', 12000);
+  }
+
   static when(t) {
     try { return new Date(t).toLocaleString([], { dateStyle: 'medium', timeStyle: 'short' }); } catch (_) { return '?'; }
   }
@@ -8846,6 +9115,7 @@ function settingsUnitOf(rel) {
 }
 
 function sizeText(n) {
+  if (n >= 1073741824) return (n / 1073741824).toFixed(2) + ' GB';
   if (n >= 1048576) return (n / 1048576).toFixed(1) + ' MB';
   if (n >= 1024) return Math.round(n / 1024) + ' KB';
   return n + ' bytes';
@@ -9224,6 +9494,106 @@ class VaultLockSettingTab extends PluginSettingTab {
     });
   }
 
+  // ------------------------------------------------------------------ storage usage (2.1.4)
+  // Under the status: the last measurement, measured again in the background when the page opens if it is
+  // older than the last sync (or than a day), and with the Refresh button. Only this block is redrawn.
+  storageBlock(c) {
+    const p = this.plugin;
+    const wrap = c.createDiv({ cls: 'vault-lock-storage' });
+    this.storageEl = wrap;
+    this.drawStorage(wrap);
+    if (!this.storageBusy && p.storageStale() && this.canMeasure()) this.measureStorage(false);
+  }
+
+  canMeasure() {
+    const p = this.plugin;
+    return p.canSync() && p.status === 'unlocked' && !!p.keys && !p.syncing && !p.busy;
+  }
+
+  drawStorage(wrap) {
+    const p = this.plugin;
+    wrap.empty();
+    const m = p.storageInfo();
+    const when = (iso) => { try { return new Date(iso).toLocaleString([], { dateStyle: 'short', timeStyle: 'short' }); } catch (_) { return iso; } };
+    const count = (n) => `${Number(n).toLocaleString()} file${n === 1 ? '' : 's'}`;
+    let desc;
+    if (m) {
+      desc = `On GitHub now: ${sizeText(m.total)} in ${count(m.files)} (encrypted)` +
+        (m.history ? ` · whole repository, with its history: about ${sizeText(m.history)}` : '') +
+        ` · measured ${when(m.t)}. ` + this.listZipText(m);
+    } else {
+      desc = 'Not measured yet.';
+    }
+    if (this.storageBusy) desc = 'Measuring… ' + (m ? desc : '');
+    else if (this.storageError) desc = `Could not measure: ${this.storageError} ` + (m ? desc : '');
+    else if (!(p.status === 'unlocked' && p.keys)) desc += ' Unlock the vault to measure again.';
+    new Setting(wrap)
+      .setName('Storage usage')
+      .setDesc(desc.trim())
+      .addButton((b) => {
+        b.setButtonText(m ? 'Refresh' : 'Measure').onClick(() => this.measureStorage(true));
+        if (this.storageBusy || !this.canMeasure()) b.setDisabled(true);
+      });
+    if (!m) return;
+    const rows = [
+      ...m.folders.map((f) => ({ name: f.name, bytes: f.bytes, files: f.files })),
+      m.top && m.top.files ? { name: 'Files at the top level', bytes: m.top.bytes, files: m.top.files, extra: true } : null,
+      m.settings && m.settings.bytes ? { name: 'Obsidian settings (copy)', bytes: m.settings.bytes, files: m.settings.files, extra: true } : null,
+      m.own ? { name: m.listZip ? 'Vault Lock (file list, compressed)' : 'Vault Lock (file list)', bytes: m.own, files: 0, extra: true } : null,
+      m.other && m.other.files ? { name: 'Not made by Vault Lock', bytes: m.other.bytes, files: m.other.files, extra: true } : null,
+    ].filter(Boolean);
+    if (!rows.length) return;
+    const max = Math.max(1, ...rows.map((r) => r.bytes));
+    const list = wrap.createDiv({ cls: 'vault-lock-storage-list' });
+    for (const r of rows) {
+      const row = list.createDiv({ cls: 'vault-lock-storage-row' + (r.extra ? ' is-extra' : '') });
+      row.createDiv({ cls: 'vault-lock-storage-name', text: r.name });
+      const bar = row.createDiv({ cls: 'vault-lock-storage-bar' });
+      const fill = bar.createDiv({ cls: 'vault-lock-storage-fill' });
+      fill.style.width = `${Math.max(r.bytes > 0 ? 1 : 0, Math.round((r.bytes / max) * 100))}%`;
+      row.createDiv({ cls: 'vault-lock-storage-size', text: sizeText(r.bytes) + (r.files ? ` · ${count(r.files)}` : '') });
+    }
+  }
+
+  // 2.1.5: whether the file list on GitHub is compressed, and what it waits for if it is not.
+  listZipText(m) {
+    const p = this.plugin;
+    if (m && m.listZip) return 'File list compressed.';
+    if (p.listZipOk()) return 'File list: compressed from the next sync with changes.';
+    const me = (p.settings.github.devices || {})[p.settings.github.deviceId];
+    const names = p.listZipWaiting().map((n) => (me && n === me.name ? `${n} (this one)` : n));
+    if (names.length) {
+      const list = names.length > 1 ? `${names.slice(0, -1).join(', ')} and ${names[names.length - 1]}` : names[0];
+      return `File list not compressed yet: it will be once ${list} ${names.length > 1 ? 'have' : 'has'} Vault Lock 2.1.5 or later and ${names.length > 1 ? 'have' : 'has'} synced.`;
+    }
+    return 'File list not compressed (this device cannot compress it).';
+  }
+
+  async measureStorage(manual) {
+    const p = this.plugin;
+    if (this.storageBusy) return;
+    if (!this.canMeasure()) {
+      if (manual) new Notice('Vault Lock: ' + (p.syncing || p.busy ? 'wait until the sync ends.' : 'unlock the vault and set up the sync with GitHub first.'), 8000);
+      return;
+    }
+    this.storageBusy = true;
+    this.storageError = null;
+    if (this.storageEl) this.drawStorage(this.storageEl);
+    let changed = false;
+    try {
+      const r = await p.measureStorage();
+      changed = !!(r && r.foldersChanged);
+    } catch (e) {
+      this.storageError = (e && e.message) || String(e);
+      if (manual) new Notice('Vault Lock: could not measure the storage: ' + this.storageError, 10000);
+    } finally {
+      this.storageBusy = false;
+    }
+    if (this.storageEl && this.storageEl.isConnected) this.drawStorage(this.storageEl);
+    // the folders on GitHub changed: the devices table, further down, is drawn again too
+    if (changed) p.refreshSettingTab();
+  }
+
   // ------------------------------------------------------------------ devices table
   // One table: a row per folder (GitHub's first-level folders, the folders in any rule, the subfolders
   // you add and the new folders of this device), a column for GitHub and one per device.
@@ -9270,7 +9640,7 @@ class VaultLockSettingTab extends PluginSettingTab {
     }
     c.createEl('p', {
       cls: 'setting-item-description vault-lock-sub-note',
-      text: '✓ = there · — = not there · ⏳ = waiting (for that device to confirm, or for the next sync) · ? = new folder of this device, not decided. ' +
+      text: '✓ = there · — = not there · ⏳ = waiting (for that device to confirm, or for the next sync) · ? = new folder of this device, not decided · empty = not on GitHub, nothing to sync. ' +
         'Click a cell to change it: your column = "Not on this device"; another device\'s column = it asks that device; GitHub on a folder of yours = "Only on this device".' +
         (g.lastSync ? ` GitHub as of the sync of ${new Date(g.lastSync).toLocaleString()}.` : ''),
     });
@@ -9327,7 +9697,17 @@ class VaultLockSettingTab extends PluginSettingTab {
     }
     if (VaultLockPlugin.inFolders(path, g.heldNew)) return { s: '?', t: 'New folder of this device: click to decide' };
     if (VaultLockPlugin.inFolders(path, g.allowedNew)) return { s: '⏳', t: 'Uploaded on the next sync' };
+    if (!this.onGitHub(path)) return { s: '—', t: 'Not on GitHub (at the last sync)', fixed: true };
     return { s: '✓', t: 'On GitHub' };
+  }
+
+  // 2.1.4: whether a row's folder was on GitHub at the last sync (its first-level folder was). A row can
+  // come only from a rule (for example "Not on this device" for a folder deleted since): it was shown with ✓.
+  // Before the first sync nothing is known, and every row counts as on GitHub, as before.
+  onGitHub(path) {
+    const g = this.plugin.settings.github;
+    if (!g.lastSync) return true;
+    return listHas(g.remoteFolders, String(path).split('/')[0]);
   }
 
   deviceCell(path, id) {
@@ -9352,6 +9732,8 @@ class VaultLockSettingTab extends PluginSettingTab {
         inherited: !exact,
       };
     }
+    // 2.1.4: a folder that is not on GitHub has nothing to sync on any device (its rules above can still be removed)
+    if (!this.onGitHub(path)) return { s: '', t: 'Not on GitHub: nothing to sync', fixed: true };
     return { s: '✓', t: 'Synced there' };
   }
 
@@ -9519,6 +9901,8 @@ class VaultLockSettingTab extends PluginSettingTab {
     new Setting(c)
       .setName('Status')
       .setDesc(p.statusText() + (configured || s.localEncrypt || g.enabled ? '' : ' Turn on "Local encryption" or "Sync with GitHub" to start.'));
+    // 2.1.4: what the repository takes on GitHub, right under the status
+    if (g.enabled && (g.owner || '').trim() && (g.repo || '').trim()) this.storageBlock(c);
     // copies of the notes that Vault Lock does not control
     const cloud = p.cloudFolder();
     if (cloud && (s.localEncrypt || g.enabled)) {
@@ -10039,4 +10423,7 @@ module.exports._internals = {
   BACKUP_DIR, MANIFEST_FILE, remoteNameOf, padmeLen, ghPad, parseManifest, manifestText,
   SETTINGS_DIR, SETTINGS_INDEX, SETTINGS_TAG, SETTINGS_INDEX_TAG, settingsNameOf, settingsKindOf, safeSettingsPath,
   parseSettingsIndex, settingsIndexText, settingsCanon, settingsUnitOf, SettingsPreviewModal,
+  obsidianAtLeast, sizeText,
+  manifestPlain, readManifestPlain, isZippedList, canDeflate, canInflate, LIST_FORMAT_ZIP, LIST_MAX,
+  zlibDeflate, zlibInflate, setForceZStreams: (v) => { FORCE_ZSTREAMS = !!v; },
 };

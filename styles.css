@@ -452,3 +452,9 @@ body.is-phone .vault-lock-storage-list {
   grid-template-columns: minmax(5em, 1fr) minmax(2.5em, 0.8fr) max-content;
   column-gap: 8px;
 }
+
+/* 2.1.8: Obsidian's loading progress in the status bar (computers) */
+.vault-lock-loadstatus {
+  color: var(--text-accent);
+  font-variant-numeric: tabular-nums;
+}

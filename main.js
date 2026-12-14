@@ -324,6 +324,7 @@ const DEVICE_FIELDS = ['name', 'notOn', 'notOnDone', 'onlyOn', 'removed', 'reads
 const DEVICE_NAME_MAX = 40;
 const RULE_SYNC_DELAY = 4000; // after changing folder rules in the settings, sync this much later
 const QUESTIONS_DELAY = 1500; // after the vault opens, the waiting questions appear this much later
+const RECENT_FIRST = 50; // 2.1.8: most recently modified notes decrypted first when opening (remembered when encrypting)
 const LOAD_BANNER_MIN = 200; // decrypted files from which the "loading your notes" banner is shown
 const LOAD_QUIET_FIRST_MS = 20000; // banner: Obsidian has not reported any file yet after this long → it stops waiting
 const LOAD_QUIET_MS = 6000; // banner: no file reported for this long → it stops waiting
@@ -405,6 +406,63 @@ function passwordProblem(pw) {
   if (new Set(s).size < 6) return 'The password uses too few different characters.';
   if (/0123456789|1234567890|abcdefghij|qwertyuiop|asdfghjkl/i.test(s)) return 'The password is too predictable (keyboard or number sequence).';
   return null;
+}
+
+// ---------------------------------------------------------------------------
+// 2.1.8: the "created" property of a note's YAML (restore dates from a copy)
+// ---------------------------------------------------------------------------
+const CREATED_PROP = 'created';
+const CREATED_RE = /^(\d{4})-(\d{2})-(\d{2})(?:([T ])(\d{2}):(\d{2})(?::(\d{2}))?)?$/;
+
+// The YAML at the top of a note: { start, end } of its lines (end = index of the closing ---), or null.
+function frontmatterRange(text) {
+  const t = text.charCodeAt(0) === 0xfeff ? text.slice(1) : text;
+  const off = text.length - t.length;
+  if (!/^---\r?\n/.test(t)) return null;
+  const m = /\r?\n---[ \t]*(\r?\n|$)/.exec(t.slice(3));
+  if (!m) return null;
+  return { start: off + t.indexOf('\n') + 1, end: off + 3 + m.index };
+}
+
+// { t: ms (local time), raw, line: [from, to] of the value } of "created:" in the YAML, or null.
+function yamlCreated(text) {
+  const r = frontmatterRange(text);
+  if (!r) return null;
+  const re = new RegExp(`^${CREATED_PROP}:[ \\t]*(.*?)[ \\t]*\\r?$`, 'm');
+  const body = text.slice(r.start, r.end);
+  const m = re.exec(body);
+  if (!m || !m[1]) return null;
+  const raw = m[1];
+  const t = createdValueTime(raw);
+  if (t == null) return null;
+  const from = r.start + m.index + m[0].indexOf(raw, CREATED_PROP.length + 1);
+  return { t, raw, from, to: from + raw.length };
+}
+
+// The value without quotes or [[ ]]: { pre, inner, post }.
+function createdParts(raw) {
+  const m = /^(["']?(?:\[\[)?)(.*?)((?:\]\])?["']?)$/.exec(raw);
+  return m ? { pre: m[1], inner: m[2], post: m[3] } : { pre: '', inner: raw, post: '' };
+}
+
+function createdValueTime(raw) {
+  const m = CREATED_RE.exec(createdParts(raw).inner);
+  if (!m) return null; // another format: left alone
+  const d = new Date(+m[1], +m[2] - 1, +m[3], m[5] ? +m[5] : 0, m[6] ? +m[6] : 0, m[7] ? +m[7] : 0);
+  const t = d.getTime();
+  return t > 0 ? t : null;
+}
+
+// The date t written in the same format (and quotes) as raw.
+function createdLike(raw, t) {
+  const { pre, inner, post } = createdParts(raw);
+  const m = CREATED_RE.exec(inner);
+  if (!m) return null;
+  const d = new Date(t);
+  const z = (n) => String(n).padStart(2, '0');
+  let v = `${d.getFullYear()}-${z(d.getMonth() + 1)}-${z(d.getDate())}`;
+  if (m[4]) v += `${m[4]}${z(d.getHours())}:${z(d.getMinutes())}` + (m[7] != null ? `:${z(d.getSeconds())}` : '');
+  return pre + v + post;
 }
 
 async function runPool(items, n, fn) {
@@ -1003,16 +1061,24 @@ function parseManifest(j) {
     const h = m && typeof e[3] === 'string' ? e[3] : '';
     files.set(n, { p: e[0], s: e[1], m: h ? m : 0, h, c: h && typeof e[4] === 'number' && e[4] > 0 ? e[4] : 0 });
   }
-  return { repo: j.repo, seq: j.seq, cfg: j.cfg && typeof j.cfg === 'object' ? j.cfg : null, files };
+  return { repo: j.repo, seq: j.seq, cfg: j.cfg && typeof j.cfg === 'object' ? j.cfg : null, files, by: parseListBy(j.by) };
 }
 
-function manifestText(repo, seq, cfg, files) {
+// 2.1.7: "by" in the file list: the device that wrote it and when ({ d: device id or '', t: ms }). Optional (lists
+// written before 2.1.7 have none); a malformed one is ignored, it only feeds the status bar.
+function parseListBy(b) {
+  if (!b || typeof b !== 'object' || typeof b.t !== 'number' || !(b.t > 0)) return null;
+  const d = typeof b.d === 'string' && /^[0-9a-f]{8,32}$/.test(b.d) ? b.d : '';
+  return { d, t: b.t };
+}
+
+function manifestText(repo, seq, cfg, files, by) {
   const f = {};
   for (const n of [...files.keys()].sort()) {
     const e = files.get(n);
     f[n] = e.m > 0 && e.h ? (e.c > 0 ? [e.p, e.s, e.m, e.h, e.c] : [e.p, e.s, e.m, e.h]) : [e.p, e.s];
   }
-  return JSON.stringify({ v: REPO_FORMAT, repo, seq, cfg, f });
+  return JSON.stringify(by ? { v: REPO_FORMAT, repo, seq, cfg, by, f } : { v: REPO_FORMAT, repo, seq, cfg, f });
 }
 
 // The files part of a list, comparable (same files and dates = same text).
@@ -1082,12 +1148,12 @@ function isZippedList(plain) {
 }
 
 // The plaintext of the file list: format 4 (compressed) or 3.
-async function manifestPlain(repo, seq, cfg, files, zip) {
-  if (!zip) return utf8(manifestText(repo, seq, cfg, files));
+async function manifestPlain(repo, seq, cfg, files, zip, by) {
+  if (!zip) return utf8(manifestText(repo, seq, cfg, files, by));
   const f = [...files.values()]
     .sort((a, b) => (a.p < b.p ? -1 : a.p > b.p ? 1 : 0))
     .map((e) => (e.m > 0 && e.h ? (e.c > 0 ? [e.p, e.s, e.m, e.h, e.c] : [e.p, e.s, e.m, e.h]) : [e.p, e.s]));
-  const z = await zlibDeflate(utf8(JSON.stringify({ v: LIST_FORMAT_ZIP, repo, seq, cfg, f })));
+  const z = await zlibDeflate(utf8(JSON.stringify(by ? { v: LIST_FORMAT_ZIP, repo, seq, cfg, by, f } : { v: LIST_FORMAT_ZIP, repo, seq, cfg, f })));
   const out = new Uint8Array(LIST_ZMARK.length + z.length);
   out.set(LIST_ZMARK, 0);
   out.set(z, LIST_ZMARK.length);
@@ -1112,7 +1178,7 @@ async function readManifestPlain(plain, nameOf) {
     if (f[n]) throw new Error('a file appears twice in the file list');
     f[n] = e;
   }
-  const m = parseManifest({ v: REPO_FORMAT, repo: j.repo, seq: j.seq, cfg: j.cfg, f });
+  const m = parseManifest({ v: REPO_FORMAT, repo: j.repo, seq: j.seq, cfg: j.cfg, by: j.by, f });
   m.zip = true;
   return m;
 }
@@ -1872,6 +1938,7 @@ function defaultSettings() {
     conflictFreeFields: CONFLICT_FREE_DEFAULT, // 2.1.6: front matter fields that never cause a conflict (comma-separated)
     conflictMode: 'merge', // 2.1.6: a note changed on two devices: 'merge' (automatically, if possible) | 'file' (conflict copy)
     lastOpenFiles: [],
+    recentFirst: [], // 2.1.8: the most recently modified notes when encrypting: decrypted first on opening
     localEncrypt: false, // encrypt the notes on this device (off by default: plain .md files, like Obsidian)
     rememberKey: false, // remember the password on this device (only without local encryption)
     excludeEncrypt: [], // whole vault encrypted locally: folders not encrypted on this device
@@ -1903,6 +1970,7 @@ function defaultSettings() {
       syncedShas: {},
       lastCommit: null,
       lastSync: null,
+      lastUp: null, // 2.1.7: last change on GitHub as this device knows it: { t, d: device id, seq, me } (status bar)
       excludeFolders: [], // before 1.15: folders not synced on this device (moved to the device rules once it has a name)
       deviceId: null, // this device in the devices table
       devices: {}, // devices table (also on GitHub, encrypted): id -> { name, notOn, notOnDone, onlyOn, removed, + times }
@@ -1945,6 +2013,10 @@ class VaultLockPlugin extends Plugin {
   }
 
   async onload() {
+    this.loadT0 = Date.now(); // 2.1.7: startup times in the log
+    // 2.1.7: resolved when startup() (run once Obsidian has loaded the layout) has finished
+    this.startupRun = new Promise((r) => { this.startupResolve = r; });
+    this.earlyPrompt = false;
     this.keys = null;
     this.token = null;
     this.status = 'init'; // init | unconfigured | locked | unlocked | locking
@@ -1979,6 +2051,14 @@ class VaultLockPlugin extends Plugin {
       this.fsx = new AdapterFS(adapter);
     }
     this.isMobileLike = !this.fsx.isNode;
+    // 2.1.7: the password is asked right away, while Obsidian is still loading the vault and the other plugins.
+    // Until 2.1.6 the screen said "Vault Lock…" until Obsidian had finished (3–5 s): now you type meanwhile, and
+    // decrypting begins once it has finished. Only when the startup will surely ask for the password.
+    if (typeof document !== 'undefined' && this.earlyAskWanted()) {
+      this.status = 'locked';
+      this.earlyPrompt = true;
+      this.renderUnlock();
+    }
     // The plugin's own writes are recorded (with the size and date they leave), so the change Obsidian
     // reports for them does not count as a change to sync
     const fsx = this.fsx;
@@ -2008,6 +2088,19 @@ class VaultLockPlugin extends Plugin {
 
     this.ribbons = [];
     if (this.isConfigured()) this.addRibbons();
+
+    // 2.1.7: status bar: the last change on GitHub, when and from which device
+    // 2.1.8: and to its left, while Obsidian loads the notes decrypted when opening, how far it has got
+    if (!Platform.isMobile) {
+      try {
+        this.loadBarEl = this.addStatusBarItem();
+        this.loadBarEl.addClass('vault-lock-loadstatus');
+        this.loadBarEl.setAttribute('data-tooltip-position', 'top');
+        this.loadBarEl.style.display = 'none';
+      } catch (_) { this.loadBarEl = null; }
+    }
+    this.updateSyncBar();
+    this.registerInterval(window.setInterval(() => this.updateSyncBar(), 60000)); // "today" / "yesterday" stay right
 
     this.addCommand({ id: 'encrypt-now', name: 'Encrypt on this device now', callback: () => this.encryptNow() });
     this.addCommand({ id: 'toggle-local', name: 'Encrypt or decrypt on this device (🔒 button)', callback: () => this.toggleLocalLock() });
@@ -2167,6 +2260,7 @@ class VaultLockPlugin extends Plugin {
     this.settings = Object.assign(defaultSettings(), d);
     this.settings.github = Object.assign(defaultSettings().github, d.github || {});
     if (!Array.isArray(this.settings.lastOpenFiles)) this.settings.lastOpenFiles = [];
+    if (!Array.isArray(this.settings.recentFirst)) this.settings.recentFirst = [];
     const ss = this.settings.github.syncedShas;
     if (!ss || typeof ss !== 'object' || Array.isArray(ss)) this.settings.github.syncedShas = {};
     if (!Array.isArray(this.settings.github.excludeFolders)) this.settings.github.excludeFolders = [];
@@ -2395,6 +2489,7 @@ class VaultLockPlugin extends Plugin {
   async saveSettings() {
     await this.writeSettingsFile(this.settings);
     this.updateCover();
+    this.updateSyncBar();
   }
 
   // 2.1.1: data.json is written whole or not at all (a copy first, then renamed over it): a window closed or
@@ -2444,6 +2539,13 @@ class VaultLockPlugin extends Plugin {
       }
     } catch (_) { /* no spare copy */ }
     return d;
+  }
+
+  // 2.1.7: ask for the password already in onload? Only when startup() will ask for it whatever it finds: local
+  // encryption on (the password is always needed), or sync on with no password remembered on this device.
+  earlyAskWanted() {
+    if (this.settingsRecovered || !this.isConfigured() || !this.settings.verifier) return false;
+    return this.coverWanted();
   }
 
   // ------------------------------------------------------- startup cover
@@ -2643,6 +2745,22 @@ class VaultLockPlugin extends Plugin {
 
   // ---------------------------------------------------------------- startup
   async startup() {
+    this.log(`startup: Obsidian finished loading ${((Date.now() - (this.loadT0 || Date.now())) / 1000).toFixed(1)} s after Vault Lock loaded` +
+      (this.earlyPrompt ? ' (the password screen was already up)' : ''));
+    try {
+      await this.startupInner();
+    } finally {
+      this.startupRun = null;
+      if (this.startupResolve) this.startupResolve();
+      // Obsidian may take the focus while it loads: back to the password field (what is typed is kept)
+      try {
+        const inp = this.overlay && this.overlaySubmit && this.overlay.querySelector('input');
+        if (inp && document.activeElement !== inp) inp.focus();
+      } catch (_) { /* ignore */ }
+    }
+  }
+
+  async startupInner() {
     try {
       const api = this.coverApi();
       const en = !!(api && api.css.enabledSnippets && api.css.enabledSnippets.has(COVER_SNIPPET));
@@ -2663,19 +2781,31 @@ class VaultLockPlugin extends Plugin {
       } catch (e) { this.log('could not remove ' + OLD_TFA_FILE + ': ' + e.message); }
       if (this.isConfigured() || (await this.hasEncryptedFiles(true, true))) {
         const plan = this.defaultPlan();
-        const hasEnc = await this.hasEncryptedFiles();
+        // 2.1.7: with local encryption the password is asked anyway: no need to read the notes looking for an
+        // encrypted one (with "Folders encrypted locally" it could read hundreds of unencrypted notes first)
+        const hasEnc = plan.encrypt ? true : await this.hasEncryptedFiles();
+        // 2.1.7: the password typed on the early screen is being checked or used: nothing changes here
+        const typed = this.earlyPrompt && this.busy;
         if (hasEnc || plan.encrypt || plan.sync) {
           // Encrypted notes, or local encryption / sync need the key: ask for the password.
-          this.status = 'locked';
+          if (!typed) this.status = 'locked';
           await this.closeFileViews({ remember: true, save: false, capture: 'ifMissing' });
           // Nothing encrypted on this device and remembered password: opens without asking for it
-          if (!hasEnc && !plan.encrypt) this.rememberedKeys = await this.loadRememberedKey();
+          if (!hasEnc && !plan.encrypt && !typed) this.rememberedKeys = await this.loadRememberedKey();
         } else {
           // Neither local encryption nor sync, and unencrypted notes: nothing to ask.
           this.status = 'unlocked';
           this.lastActivity = Date.now();
         }
-        this.showLockScreen();
+        // 2.1.7: the early password screen stays as it is (with what you are typing), unless the startup found
+        // a remembered password, or there is nothing to ask after all
+        let keep = false;
+        if (this.earlyPrompt) {
+          if (this.busy) keep = true; // the password typed is being checked or used (or "Reconnect to GitHub")
+          else if (this.status === 'locked' && !this.rememberedKeys && this.overlaySubmit) keep = true; // still typing
+        }
+        if (!keep) this.showLockScreen();
+        else this.log(`password screen shown ${((Date.now() - this.loadT0) / 1000).toFixed(1)} s earlier than up to 2.1.6`);
         if (this.status === 'unlocked') this.restoreLayout();
         if (this.status === 'unlocked') this.checkPrivateLeftovers().catch(() => {});
       } else {
@@ -2809,7 +2939,9 @@ class VaultLockPlugin extends Plugin {
     if (!(this.status === 'unlocked' || this.status === 'locking')) return false;
     this.emergencyDone = true;
     // Save the layout now (synchronously) so it can be restored on the next start
-    this.captureLayout();
+    // (2.1.7: unless the tabs were already closed for the next start: the layout saved then is the good one)
+    if (!this.layoutHeld) this.captureLayout();
+    this.rememberRecent(); // 2.1.8
     try {
       const dir = (this.manifest && this.manifest.dir) || `${this.app.vault.configDir}/plugins/vault-lock-crypt`;
       // written whole or not at all (2.1.1): the window may be destroyed while this runs
@@ -2944,25 +3076,48 @@ class VaultLockPlugin extends Plugin {
     const files = (await this.listFiles()).filter((f) => !SPECIAL.has(f) && !CONFLICT_RE.test(f));
     const vset = new Set(files);
     const cmap = this.settings.ctimes || (this.settings.ctimes = {});
-    const res = { restored: 0, same: 0, changed: 0, missing: 0, failed: 0 };
+    const res = { restored: 0, same: 0, changed: 0, changedFixed: 0, missing: 0, failed: 0, yaml: 0, win: 0, winFailed: 0, winOff: false };
+    const winList = []; // 2.1.8: Windows creation dates to set, all at once at the end
     const backupPlain = async (rel) => {
       const b = await bfs.read(rel);
       return isEncrypted(b) ? decryptBuffer(this.keys, b) : b;
     };
-    const apply = async (rel, brel) => {
+    // 2.1.8: the copy's creation date: its "created" property if it has one, otherwise the file's (Windows) date
+    const copyCreated = (bplain, b, bm) => {
+      try {
+        const y = yamlCreated(fromUtf8(bplain));
+        if (y) return y.t;
+      } catch (_) { /* not text */ }
+      return b.birthtimeMs > 0 ? Math.min(Math.round(b.birthtimeMs), bm) : bm;
+    };
+    // changed: the note changed since the copy (2.1.8): only its creation date comes from the copy,
+    // the modification date stays (the content did change).
+    const apply = async (rel, brel, bplain, changed = false, aplain = null) => {
       const b = await fs.promises.stat(bfs.abs(brel));
       const bm = Math.round(b.mtimeMs);
-      const bc = b.birthtimeMs > 0 ? Math.min(Math.round(b.birthtimeMs), bm) : bm;
+      const bc = copyCreated(bplain || (await backupPlain(brel)), b, bm);
       const cur = await this.fsx.stat(rel);
       if (!cur) return;
       let did = false;
-      if (bm < cur.mtime - MTIME_TOL && (await this.fsx.setMtime(rel, bm, bc))) did = true;
+      if (!changed && bm < cur.mtime - MTIME_TOL && (await this.fsx.setMtime(rel, bm, bc))) did = true;
+      // 2.1.8: the note's own "created" counts as known too: a creation date is never moved forwards
+      let curY = null;
+      if (/\.md$/i.test(rel)) {
+        try { curY = yamlCreated(fromUtf8(aplain || (await this.localPlain(rel)))); } catch (_) { curY = null; }
+      }
       const known = [cmap[rel], cur.ctime, cur.mtime].filter((x) => typeof x === 'number' && x > 0);
-      if (!known.length || bc < Math.min(...known) - MTIME_TOL) {
+      if ((!known.length || bc < Math.min(...known) - MTIME_TOL) && !(curY && curY.t <= bc)) {
         cmap[rel] = bc;
         did = true;
       }
-      if (did) res.restored++;
+      if (!(curY && curY.t <= bc)) {
+        // 2.1.8: the file's creation date in Windows (what Properties shows), if it is newer
+        if (process.platform === 'win32' && cur.ctime > 0 && bc < cur.ctime - MTIME_TOL) winList.push({ rel, p: this.fsx.abs(rel), t: bc });
+        // 2.1.8: the note's "created" property, if it has one and it is newer (same format, modification date kept)
+        if (curY && (await this.fixYamlCreated(rel, bc))) { res.yaml++; did = true; }
+      }
+      if (changed) { if (did) res.changedFixed++; }
+      else if (did) res.restored++;
       else res.same++;
     };
     // 1) same path and same content
@@ -2974,8 +3129,13 @@ class VaultLockPlugin extends Plugin {
       try {
         if (!bset.has(rel)) { unmatched.push(rel); return; }
         const [a, b] = await Promise.all([this.localPlain(rel), backupPlain(rel)]);
-        if (!bytesEqual(a, b)) { res.changed++; return; }
-        await apply(rel, rel);
+        if (!bytesEqual(a, b)) {
+          // 2.1.8: changed since the copy (Linter, a template, an edit): same note, so its creation date still counts
+          res.changed++;
+          await apply(rel, rel, b, true, a);
+          return;
+        }
+        await apply(rel, rel, b, false, a);
       } catch (e) {
         console.error('[Vault Lock] dates', rel, e);
         res.failed++;
@@ -3011,8 +3171,93 @@ class VaultLockPlugin extends Plugin {
         }
       }
     }
+    // 2.1.8: Windows creation dates, in one go
+    if (winList.length) {
+      say(`Setting the creation date in Windows… (${winList.length})`);
+      const w = await this.setWindowsCreated(winList);
+      res.win = w.ok;
+      res.winFailed = winList.length - w.ok;
+      res.winOff = !!w.unavailable;
+    }
     await this.saveSettings();
     return res;
+  }
+
+  // 2.1.8: the "created" property gets the date t if it holds a newer one (same format). Only the YAML line
+  // changes; the modification date is kept. Notes still encrypted, or with "created" in another format, are left alone.
+  async fixYamlCreated(rel, t) {
+    const f = this.app.vault.getAbstractFileByPath(rel);
+    if (!f || !f.stat || typeof this.app.vault.process !== 'function') return false;
+    const raw = await this.fsx.read(rel);
+    if (isEncrypted(raw)) return false;
+    const y = yamlCreated(fromUtf8(raw));
+    if (!y) return false;
+    const nv = createdLike(y.raw, t);
+    if (!nv || nv === y.raw) return false;
+    const nt = createdValueTime(nv);
+    if (nt == null || nt >= y.t) return false; // only backwards (at the precision of its format)
+    const keep = f.stat.mtime;
+    let done = false;
+    await this.app.vault.process(f, (data) => {
+      const z = yamlCreated(data);
+      if (!z || z.raw !== y.raw) return data; // changed meanwhile: left alone
+      done = true;
+      return data.slice(0, z.from) + nv + data.slice(z.to);
+    }, { mtime: keep });
+    if (!done) return false;
+    const st = await this.fsx.stat(rel);
+    if (st && Math.abs(st.mtime - keep) > MTIME_TOL) await this.fsx.setMtime(rel, keep);
+    return true;
+  }
+
+  // 2.1.8: Node cannot change a file's creation date on Windows: Windows PowerShell does it, once for the
+  // whole list (read from a temporary file, deleted afterwards). Each date is checked afterwards.
+  async setWindowsCreated(list) {
+    if (typeof process === 'undefined' || process.platform !== 'win32') return { ok: 0, unavailable: true };
+    let cp;
+    let os;
+    try { cp = require('child_process'); os = require('os'); } catch (_) { return { ok: 0, unavailable: true }; }
+    const tmp = nodePath.join(os.tmpdir(), `vault-lock-dates-${Date.now()}.json`);
+    const script =
+      "$ErrorActionPreference='Stop';$l=Get-Content -LiteralPath $env:VAULT_LOCK_DATES -Raw -Encoding UTF8|ConvertFrom-Json;" +
+      'foreach($e in $l){try{[System.IO.File]::SetCreationTimeUtc([string]$e.p,[DateTimeOffset]::FromUnixTimeMilliseconds([int64]$e.t).UtcDateTime)}catch{}}';
+    let ran = false;
+    try {
+      await fs.promises.writeFile(tmp, JSON.stringify(list.map((e) => ({ p: e.p, t: e.t }))), 'utf8');
+      ran = await new Promise((resolve) => {
+        let child;
+        try {
+          child = cp.spawn('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', script], {
+            env: Object.assign({}, process.env, { VAULT_LOCK_DATES: tmp }),
+            windowsHide: true,
+            stdio: ['ignore', 'ignore', 'pipe'],
+          });
+        } catch (e) {
+          this.log('creation dates: PowerShell could not start: ' + (e && e.message));
+          return resolve(false);
+        }
+        let err = '';
+        child.stderr.on('data', (d) => { if (err.length < 2000) err += d; });
+        const timer = setTimeout(() => { try { child.kill(); } catch (_) { /* ignore */ } }, 5 * 60000);
+        child.on('error', (e) => { clearTimeout(timer); this.log('creation dates: PowerShell could not start: ' + (e && e.message)); resolve(false); });
+        child.on('close', (code) => {
+          clearTimeout(timer);
+          if (code !== 0) this.log(`creation dates: PowerShell ended with code ${code}${err ? ': ' + err.trim().slice(0, 300) : ''}`);
+          resolve(true);
+        });
+      });
+    } finally {
+      try { await fs.promises.unlink(tmp); } catch (_) { /* ignore */ }
+    }
+    let ok = 0;
+    for (const e of list) {
+      try {
+        const st = await fs.promises.stat(e.p);
+        if (st.birthtimeMs > 0 && Math.abs(st.birthtimeMs - e.t) <= MTIME_TOL) ok++;
+      } catch (_) { /* ignore */ }
+    }
+    this.log(`creation dates: ${ok} of ${list.length} set in Windows`);
+    return { ok, unavailable: !ran };
   }
 
   async importDatesWithNotice(dir) {
@@ -3022,7 +3267,13 @@ class VaultLockPlugin extends Plugin {
       n.setMessage(
         `Vault Lock: dates restored on ${r.restored} note(s). ` +
           (r.same ? `${r.same} already had that date or an older one. ` : '') +
-          (r.changed ? `${r.changed} have changed since the copy and are left alone. ` : '') +
+          (r.changed ? `${r.changed} have changed since the copy: they keep today's modification date` +
+            (r.changedFixed ? `, and ${r.changedFixed} of them got the copy's creation date. ` : '. ') : '') +
+          (r.yaml ? `"created" property corrected in ${r.yaml} note(s). ` : '') +
+          (r.win ? `Creation date set in Windows on ${r.win} file(s). ` : '') +
+          (r.winFailed ? (r.winOff
+            ? `Windows did not let PowerShell run: the creation date of ${r.winFailed} file(s) stays only in Vault Lock (createdTime). `
+            : `The Windows creation date of ${r.winFailed} file(s) could not be changed (details in the log). `) : '') +
           (r.missing ? `${r.missing} are not in the copy. ` : '') +
           (r.failed ? `${r.failed} with errors (details in the console). ` : '') +
           (r.restored && this.canSync() ? 'They will be uploaded to GitHub on the next sync.' : '')
@@ -3261,7 +3512,7 @@ class VaultLockPlugin extends Plugin {
   // 'private' (only the private folders) or 'all'.
   async decryptAll(password, onProgress, opts = {}) {
     const scope = opts.scope || 'normal';
-    const files = await this.listFiles();
+    const files = this.firstFiles(await this.listFiles()); // 2.1.8: open tabs and recent notes first
     const cache = new Map();
     if (this.keys) cache.set(this.keys.id, Promise.resolve(this.keys));
     if (this.pkeys) cache.set(this.pkeys.id, Promise.resolve(this.pkeys));
@@ -3778,11 +4029,12 @@ class VaultLockPlugin extends Plugin {
   async closeFileViews({ remember, save, capture, encrypting, only }) {
     const leaves = [];
     const paths = [];
+    const types = [];
     this.app.workspace.iterateAllLeaves((leaf) => {
       let st;
       try { st = leaf.getViewState(); } catch (_) { return; }
       const file = st && st.state && st.state.file;
-      if (typeof file === 'string') { leaves.push(leaf); paths.push(file); }
+      if (typeof file === 'string') { leaves.push(leaf); paths.push(file); types.push(st.type); }
     });
     if (save) {
       for (const leaf of leaves) {
@@ -3796,8 +4048,12 @@ class VaultLockPlugin extends Plugin {
     // When encrypting, also the notes about to be encrypted: they are closed while still plain, so that
     // no editor keeps the encrypted text (another plugin could add properties to it and save it).
     const inScope = (k) => (only ? only(paths[k]) : true);
-    const risky = leaves.filter((l, k) => inScope(k) && (this.isRiskyLeaf(l) || (encrypting && /\.md$/i.test(paths[k]) && this.shouldEncryptLocal(paths[k]))));
-    if (risky.length && capture !== 'never' && (capture === 'always' || !this.settings.savedLayout)) this.captureLayout();
+    // 2.1.7: only views that show the note itself. Linked side panels (outline, backlinks…) only name the note:
+    // they never hold its text, and emptying them lost them from the layout.
+    const risky = leaves.filter((l, k) => inScope(k) && (this.isRiskyLeaf(l) || (encrypting && FILE_VIEWS.has(types[k]) && /\.md$/i.test(paths[k]) && this.shouldEncryptLocal(paths[k]))));
+    // 2.1.7: if the tabs were already closed for the next start (hideTabsForNextStart), the layout saved then is
+    // the good one. Saving it again here kept the layout with the tabs already empty: on opening, empty tabs.
+    if (risky.length && capture !== 'never' && !this.layoutHeld && (capture === 'always' || !this.settings.savedLayout)) this.captureLayout();
     for (const leaf of risky) {
       try { await leaf.setViewState({ type: 'empty' }); } catch (_) { /* ignore */ }
     }
@@ -3838,7 +4094,8 @@ class VaultLockPlugin extends Plugin {
         }
       }
     }
-    if (unlocked || !this.settings.savedLayout) this.captureLayout();
+    if (!this.layoutHeld && (unlocked || !this.settings.savedLayout)) this.captureLayout();
+    this.layoutHeld = true; // 2.1.7: from now on the saved layout is not replaced (the tabs are about to be emptied)
     this.settings.lastOpenFiles = [...new Set(paths)].slice(0, 20);
     for (const leaf of leaves) {
       try { await leaf.setViewState({ type: 'empty' }); } catch (_) { /* ignore */ }
@@ -3901,6 +4158,7 @@ class VaultLockPlugin extends Plugin {
     }
     this.settings.savedLayout = null;
     this.restoringLayout = false;
+    this.layoutHeld = false;
     this.loadLayoutDone();
     await this.saveSettings();
   }
@@ -3939,6 +4197,34 @@ class VaultLockPlugin extends Plugin {
     if (n) this.log(`${n} open note(s) reloaded after decrypting`);
   }
 
+  // 2.1.8: the notes modified most recently (the date Obsidian shows as file.mtime, the one a "recent" base sorts
+  // by), taken from what Obsidian already has in memory: nothing is read from disk. Private folders are left out
+  // (they stay encrypted when the vault opens).
+  rememberRecent() {
+    try {
+      const files = this.app.vault.getMarkdownFiles();
+      const top = files
+        .filter((f) => f && f.stat && !inTrash(f.path) && !this.isPrivate(f.path))
+        .sort((a, b) => (b.stat.mtime || 0) - (a.stat.mtime || 0))
+        .slice(0, RECENT_FIRST)
+        .map((f) => f.path);
+      if (top.length) this.settings.recentFirst = top;
+    } catch (_) { /* the order only makes opening feel faster */ }
+  }
+
+  // 2.1.8: the files to decrypt first: the open tabs (and side views such as a base), then the recent notes.
+  priorityPaths() {
+    return [...new Set([...(this.settings.lastOpenFiles || []), ...(this.settings.recentFirst || [])])];
+  }
+
+  // The same files, those of priorityPaths() first (in that order), then the rest as they were.
+  firstFiles(files) {
+    const rank = new Map(this.priorityPaths().map((p, i) => [p, i]));
+    if (!rank.size) return files;
+    const first = files.filter((f) => rank.has(f)).sort((a, b) => rank.get(a) - rank.get(b));
+    return first.concat(files.filter((f) => !rank.has(f)));
+  }
+
   // After decrypting, Obsidian reads every changed file again and indexes the notes; with thousands of
   // files that takes a while, and tabs and lists stay empty meanwhile. A small banner shows how far it
   // has got. It never blocks anything and goes away by itself: when Obsidian has reported every file
@@ -3963,6 +4249,10 @@ class VaultLockPlugin extends Plugin {
       if (byIndex && isNote(p) !== indexed) return;
       st.pending.delete(p);
       st.last = Date.now();
+      if (st.prio && st.prio.delete(p) && !st.prio.size) {
+        st.prioAt = st.last;
+        this.log(`the open tabs and the ${RECENT_FIRST} most recent notes were ready ${((st.last - st.t0) / 1000).toFixed(1)} s after decrypting`);
+      }
       if (!st.pending.size && !st.layout) this.stopLoadBanner('done');
       else if (st.last - st.shownAt >= 100) this.renderLoadBanner(); // updated here too: timers may run late
     };
@@ -3984,6 +4274,12 @@ class VaultLockPlugin extends Plugin {
     if (list.length < LOAD_BANNER_MIN || typeof document === 'undefined' || !document.body) return this.stopLoadBanner('small');
     const isNote = (p) => /\.md$/i.test(p);
     st.pending = new Set(list.filter((p) => !(st.byIndex && isNote(p) ? st.indexed.has(p) : st.read.has(p))));
+    // 2.1.8: the open tabs and recent notes (decrypted first): how many are ready
+    const inList = new Set(list);
+    const prio = this.priorityPaths().filter((p) => inList.has(p));
+    st.prioTotal = prio.length;
+    st.prio = new Set(prio.filter((p) => st.pending.has(p)));
+    st.prioAt = st.prio.size ? 0 : Date.now();
     st.read = null;
     st.indexed = null;
     st.total = list.length;
@@ -4014,6 +4310,8 @@ class VaultLockPlugin extends Plugin {
   renderLoadBanner() {
     const st = this.loadTrack;
     if (!st || !st.pending) return;
+    // 2.1.8: on computers, in the status bar next to the last sync (no banner over the notes); phones have no status bar
+    if (this.loadBarEl) return this.renderLoadStatus(st);
     if (!st.el) {
       st.el = document.body.createDiv({ cls: 'vault-lock-loadbar' });
       st.text = st.el.createDiv({ cls: 'vault-lock-loadbar-text' });
@@ -4037,6 +4335,24 @@ class VaultLockPlugin extends Plugin {
     st.shownAt = Date.now();
   }
 
+  // 2.1.8: the progress of Obsidian's loading, in the status bar.
+  renderLoadStatus(st) {
+    const el = this.loadBarEl;
+    const done = st.total - st.pending.size;
+    const pct = Math.min(99, Math.floor((done / st.total) * 100)); // 100 % = gone
+    const prioReady = st.prioTotal - (st.prio ? st.prio.size : 0);
+    let text;
+    if (!st.pending.size) text = 'Restoring tabs…';
+    else text = `Loading notes ${pct} % · ${done.toLocaleString()}/${st.total.toLocaleString()}` + (st.prioTotal && !st.prio.size ? ' · recent ✓' : '');
+    if (el.textContent !== text) el.setText(text);
+    el.setAttribute('aria-label',
+      `Obsidian is reading and indexing the notes decrypted when opening: ${done.toLocaleString()} of ${st.total.toLocaleString()} files.` +
+      (st.prioTotal ? `\nYour open tabs and ${RECENT_FIRST} most recent notes went first: ${prioReady} of ${st.prioTotal} ready.` : '') +
+      '\nSearch, links and bases may be incomplete until it finishes.');
+    el.style.display = '';
+    st.shownAt = Date.now();
+  }
+
   stopLoadBanner(why) {
     const st = this.loadTrack;
     if (!st) return;
@@ -4046,6 +4362,7 @@ class VaultLockPlugin extends Plugin {
       try { if (typeof src.offref === 'function') src.offref(ref); } catch (_) { /* ignore */ }
     }
     if (st.el) st.el.remove();
+    if (this.loadBarEl) { this.loadBarEl.style.display = 'none'; this.loadBarEl.setText(''); }
     if (!st.pending) return; // decrypting did not finish (error, or locked meanwhile)
     const s = ((Date.now() - st.t0) / 1000).toFixed(1);
     const early = `${st.early} of them already while decrypting`;
@@ -4477,6 +4794,7 @@ class VaultLockPlugin extends Plugin {
     try {
       if (this.restoring) { try { await this.restoring; } catch (_) { /* ignore */ } }
       const tl = Date.now();
+      this.rememberRecent(); // 2.1.8 (saved with the settings right below)
       await this.closeFileViews({ remember: true, save: true, capture: 'always', encrypting: true });
       const res = await this.encryptAll((d, t) => this.setBusyText(`Encrypting… ${d}/${t}`, d, t));
       if (res.failed.length) {
@@ -4520,6 +4838,14 @@ class VaultLockPlugin extends Plugin {
       if (!keys) {
         this.renderUnlock('Wrong password.');
         return;
+      }
+      // 2.1.7: password typed on the early screen: decrypting waits until Obsidian has finished loading
+      if (this.startupRun) {
+        this.setBusyText('Obsidian is finishing loading…');
+        const tw = Date.now();
+        await this.startupRun;
+        this.log(`password typed before Obsidian finished loading: waited ${((Date.now() - tw) / 1000).toFixed(1)} s more`);
+        this.setBusyText('Opening…');
       }
       this.keys = keys;
       await this.loadToken();
@@ -4687,6 +5013,7 @@ class VaultLockPlugin extends Plugin {
       if (rk) {
         const g = this.settings.github;
         Object.assign(g, { syncedShas: rk.newBase, lastCommit: rk.head, repoId: rk.repoId, repoSeq: 1, manifestSha: rk.manifestSha });
+        g.lastUp = { t: Date.now(), d: g.deviceId || '', seq: 1, me: true };
         g.syncedRepo = this.repoIdent();
         g.lastSync = new Date().toISOString();
       }
@@ -4804,7 +5131,7 @@ class VaultLockPlugin extends Plugin {
     const got = new Map((fin.tree || []).filter((t) => t.type === 'blob').map((t) => [t.path, t.sha]));
     for (const [nm, e] of files) if (got.get(nm) !== e.s) throw new Error(`GitHub stored ${e.p} differently than expected`);
     const repoId = hex(randomBytes(16));
-    const enc = ghPad(await encryptBytes(newK, MANIFEST_FILE, await manifestPlain(repoId, 1, this.cfgForManifest(), files, this.listZipOk())));
+    const enc = ghPad(await encryptBytes(newK, MANIFEST_FILE, await manifestPlain(repoId, 1, this.cfgForManifest(), files, this.listZipOk(), this.listByMe())));
     const t2 = await this.ghOk('POST', `${R}/git/trees`, cur ? { base_tree: cur, tree: [await this.manifestEntry(R, enc)] } : { tree: [await this.manifestEntry(R, enc)] });
     const nc = await this.ghOk('POST', `${R}/git/commits`, { message: this.commitMessage(), tree: t2.sha, parents: st.headSha ? [st.headSha] : [] });
     const bp = branch.split('/').map(encodeURIComponent).join('/');
@@ -6037,6 +6364,7 @@ class VaultLockPlugin extends Plugin {
     if (!headSha) return st;
     const commit = await this.ghOk('GET', `${R}/git/commits/${headSha}`);
     st.baseTree = commit.tree.sha;
+    st.headDate = Date.parse((commit.committer && commit.committer.date) || (commit.author && commit.author.date) || '') || 0; // 2.1.7
     const treeRes = await this.listVaultTree(R, st.baseTree, { settingsIndex: true });
     if (treeRes.settings) st.settingsSize = treeRes.settings;
     for (const t of treeRes.tree || []) {
@@ -6348,7 +6676,7 @@ class VaultLockPlugin extends Plugin {
     const repoId = hex(randomBytes(16));
     // 2.1.5: format 3 here (the devices of the previous repository may not all be in the table); the next sync
     // with changes compresses it if every device reads it
-    const enc = ghPad(await encryptBytes(this.keys, MANIFEST_FILE, await manifestPlain(repoId, 1, this.cfgForManifest(), files, false)));
+    const enc = ghPad(await encryptBytes(this.keys, MANIFEST_FILE, await manifestPlain(repoId, 1, this.cfgForManifest(), files, false, this.listByMe())));
     const t2 = await this.ghOk('POST', `${R}/git/trees`, { base_tree: cur, tree: [await this.manifestEntry(R, enc)] });
     const nc = await this.ghOk('POST', `${R}/git/commits`, { message: this.commitMessage(), tree: t2.sha, parents: st.headSha ? [st.headSha] : [] });
     const bp = branch.split('/').map(encodeURIComponent).join('/');
@@ -6364,6 +6692,7 @@ class VaultLockPlugin extends Plugin {
     g.lastCommit = nc.sha;
     g.repoId = repoId;
     g.repoSeq = 1;
+    g.lastUp = { t: Date.now(), d: g.deviceId || '', seq: 1, me: true }; // 2.1.7
     g.manifestSha = await gitBlobSha(enc);
     g.syncedRepo = this.repoIdent();
     g.legacyRepo = null;
@@ -6870,7 +7199,8 @@ class VaultLockPlugin extends Plugin {
         const repoId = man ? man.repo : hex(randomBytes(16));
         const seq = (man ? man.seq : 0) + 1;
         const zipList = this.listZipOk(); // 2.1.5: compressed when every device reads it
-        const enc = ghPad(await encryptBytes(this.keys, MANIFEST_FILE, await manifestPlain(repoId, seq, cfgOut, listed, zipList)));
+        const by = this.listByMe();
+        const enc = ghPad(await encryptBytes(this.keys, MANIFEST_FILE, await manifestPlain(repoId, seq, cfgOut, listed, zipList, by)));
         const t2 = await this.ghOk('POST', `${R}/git/trees`, cur ? { base_tree: cur, tree: [await this.manifestEntry(R, enc)] } : { tree: [await this.manifestEntry(R, enc)] });
         const nc = await this.ghOk('POST', `${R}/git/commits`, { message: this.commitMessage(), tree: t2.sha, parents: headSha ? [headSha] : [] });
         const r = await this.gh('PATCH', `${R}/git/refs/heads/${branchPath}`, { sha: nc.sha, force: false });
@@ -6881,10 +7211,12 @@ class VaultLockPlugin extends Plugin {
         g.repoId = repoId;
         g.repoSeq = seq;
         g.manifestSha = await gitBlobSha(enc);
+        this.noteListBy({ seq, by }, st, true);
       } else {
         g.repoId = man.repo;
         g.repoSeq = man.seq;
         g.manifestSha = st.manifestSha;
+        this.noteListBy(man, st);
       }
       for (const [rel, l, e] of uploaded) newBase[rel] = { l, r: l, e };
       g.syncedRepo = ident;
@@ -7118,6 +7450,7 @@ class VaultLockPlugin extends Plugin {
 
     this.busy = true;
     this.renderBusy('Connecting to GitHub…');
+    if (this.startupRun) await this.startupRun; // 2.1.7: from the early password screen
     const g = this.settings.github;
     Object.assign(g, { owner, repo, branch, enabled: true });
     this.token = token;
@@ -7242,6 +7575,7 @@ class VaultLockPlugin extends Plugin {
       g.repoId = st.manifest ? st.manifest.repo : null;
       g.repoSeq = st.manifest ? st.manifest.seq : 0;
       g.manifestSha = st.manifest ? st.manifestSha : null;
+      if (st.manifest) this.noteListBy(st.manifest, st);
       g.syncedRepo = this.repoIdent();
       g.legacyRepo = null;
       this.settings.shaCache = {};
@@ -7414,6 +7748,84 @@ class VaultLockPlugin extends Plugin {
     this.loggedIdentity = now;
     const all = this.activeDevices().map(([id, e]) => `${e.name} (${id.slice(0, 6)})`).join(', ');
     this.log(`this device: ${now}; devices in the table: ${all || '(none)'}`);
+  }
+
+  // ---------------------------------------------------- status bar (2.1.7)
+  // The "by" written in the file list: this device and now.
+  listByMe() {
+    return { d: this.settings.github.deviceId || '', t: Date.now() };
+  }
+
+  // Keeps the last change on GitHub as this device knows it. mine: this device just wrote the list.
+  // A list written by a version before 2.1.7 has no "by": then the time of GitHub's last commit, device unknown.
+  noteListBy(man, st, mine = false) {
+    const g = this.settings.github;
+    if (!man) return;
+    if (mine && man.by) {
+      g.lastUp = { t: man.by.t, d: man.by.d, seq: man.seq, me: true };
+    } else if (man.by) {
+      const me = !!man.by.d && man.by.d === g.deviceId;
+      // same list as last time: keep what was known (e.g. "me" for a list this device wrote before it had a name)
+      if (!(g.lastUp && g.lastUp.seq === man.seq && g.lastUp.t === man.by.t)) g.lastUp = { t: man.by.t, d: man.by.d, seq: man.seq, me };
+    } else if (!g.lastUp || g.lastUp.seq !== man.seq) {
+      g.lastUp = { t: (st && st.headDate) || 0, d: '', seq: man.seq, me: false, old: true };
+    }
+  }
+
+  static whenText(t) {
+    const d = new Date(t);
+    const hm = d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+    const day = (x) => new Date(x.getFullYear(), x.getMonth(), x.getDate()).getTime();
+    const diff = Math.round((day(new Date()) - day(d)) / 86400000);
+    if (diff === 0) return `today ${hm}`;
+    if (diff === 1) return `yesterday ${hm}`;
+    return `${d.toLocaleDateString([], { day: '2-digit', month: '2-digit', year: 'numeric' })} ${hm}`;
+  }
+
+  syncBarDevice(u) {
+    const g = this.settings.github;
+    const e = u.d ? (g.devices || {})[u.d] : null;
+    if (u.me || (u.d && u.d === g.deviceId)) return e && e.name ? e.name : 'this device';
+    if (e) return e.name;
+    return u.old ? 'a device on an older Vault Lock' : 'another device';
+  }
+
+  updateSyncBar() {
+    if (Platform.isMobile) return; // Obsidian has no status bar on phones and tablets
+    try {
+      const g = this.settings && this.settings.github;
+      const show = !!g && this.syncOn() && this.status !== 'unconfigured';
+      if (!show) {
+        if (this.syncBarEl) this.syncBarEl.style.display = 'none';
+        return;
+      }
+      if (!this.syncBarEl) {
+        this.syncBarEl = this.addStatusBarItem();
+        this.syncBarEl.addClass('vault-lock-syncbar');
+        this.syncBarEl.setAttribute('data-tooltip-position', 'top');
+      }
+      const el = this.syncBarEl;
+      el.style.display = '';
+      const u = g.lastUp;
+      const mine = g.lastSync ? 'This device last synced ' + VaultLockPlugin.whenText(Date.parse(g.lastSync)) + '.' : 'This device has not synced yet.';
+      let text;
+      let tip;
+      if (u && u.t > 0) {
+        const who = this.syncBarDevice(u);
+        const isMe = u.me || (!!u.d && u.d === g.deviceId);
+        text = `GitHub: ${VaultLockPlugin.whenText(u.t)} · ${who}`;
+        tip = `Last change on GitHub: ${new Date(u.t).toLocaleString()}, from ${who}${isMe && who !== 'this device' ? ' (this device)' : ''}` +
+          (u.old ? ' (time of the last commit)' : '') + `.\n${mine}\nUpdated with every sync of this device.`;
+      } else if (g.lastSync) {
+        text = `GitHub: ${VaultLockPlugin.whenText(Date.parse(g.lastSync))} · this device`;
+        tip = `${mine}\nThe device of the last change on GitHub is known after the next sync.`;
+      } else {
+        text = 'GitHub: not synced yet';
+        tip = 'This device has not synced with GitHub yet.';
+      }
+      if (el.textContent !== text) el.setText(text);
+      el.setAttribute('aria-label', tip);
+    } catch (_) { /* the status bar is only informative */ }
   }
 
   myDevice() {
@@ -10586,7 +10998,10 @@ class VaultLockSettingTab extends PluginSettingTab {
           'Restore dates from a copy',
           'If you have an old copy of the vault (unencrypted, or encrypted by Vault Lock with the same password), ' +
             'the notes that are still identical to the copy get back their modification and creation dates if the copy\'s are older. ' +
-            'Notes that have changed since then are left alone. Restored dates are uploaded to GitHub on the next sync.'
+            'Notes that have changed since then (by Linter, for example) keep their modification date but get the copy\'s creation date. ' +
+            'The creation date is the copy\'s "created" property, or the file\'s date if it has none; it is also set in Windows ' +
+            '(with PowerShell) and in the note\'s "created" property, if that holds a later date. ' +
+            'Restored dates are uploaded to GitHub on the next sync.'
         )
           .addText((t) => {
             dirText = t;
@@ -10653,6 +11068,7 @@ class VaultLockSettingTab extends PluginSettingTab {
 module.exports = VaultLockPlugin;
 module.exports.default = VaultLockPlugin;
 module.exports._internals = {
+  yamlCreated, createdLike, createdValueTime, // 2.1.8
   encryptBytes, encryptBytesSync, decryptBuffer, isEncrypted, gitBlobSha, INIT_FILE, CFG_FILE, IDX_FILE,
   NodeFS, AdapterFS, sha256hex,
   REPO_FILE, KEY_STORE, COVER_SNIPPET, COVER_READY, COVER_CSS, VaultLockSettingTab, extractInjected, looksInjected,

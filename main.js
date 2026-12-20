@@ -6738,6 +6738,11 @@ class VaultLockPlugin extends Plugin {
     if (!this.keys) throw new Error('The vault is locked.');
     if (this.syncing) throw new Error('A sync is already running.');
     this.syncing = true;
+    // 2.1.10: notes open in an editor. What you typed is saved before comparing with GitHub (Obsidian saves a
+    // moment after typing), and afterwards the editor shows what was downloaded: until 2.1.9 it kept the old
+    // text, and Linter or a template saved it back on top of the download when you left the note.
+    let viewSnap = null;
+    try { await this.saveOpenViews(); viewSnap = this.snapOpenViews(); } catch (_) { viewSnap = null; }
     const seq0 = this.changeSeq;
     const say = (t, d, n) => { if (progress) progress(t, d, n); };
     const g = this.settings.github;
@@ -7276,8 +7281,55 @@ class VaultLockPlugin extends Plugin {
         restored,
       };
     } finally {
+      if (viewSnap && viewSnap.length) {
+        try { await this.refreshSyncedViews(viewSnap); } catch (e) { console.error('[Vault Lock] open notes after sync', e); }
+      }
       this.syncing = false;
     }
+  }
+
+  // 2.1.10: the open notes and the text each editor had when the sync started.
+  snapOpenViews() {
+    const out = [];
+    try {
+      this.app.workspace.iterateAllLeaves((leaf) => {
+        const v = leaf.view;
+        if (!v || !v.file || typeof v.getViewData !== 'function' || typeof v.setViewData !== 'function') return;
+        if (!/\.md$/i.test(v.file.path)) return;
+        out.push({ leaf, rel: v.file.path, text: v.getViewData() });
+      });
+    } catch (_) { /* ignore */ }
+    return out;
+  }
+
+  // 2.1.10: after a sync, each open note shows what is on disk now (downloaded, merged), without closing the
+  // tab (cursor and scroll stay). If you typed in it during the sync, it is left as you have it: your text is
+  // saved as usual, and the next sync compares it.
+  async refreshSyncedViews(snap) {
+    let n = 0;
+    for (const it of snap) {
+      try {
+        const v = it.leaf.view;
+        if (!v || !v.file || v.file.path !== it.rel || typeof v.getViewData !== 'function') continue;
+        if (!(await this.fsx.exists(it.rel))) continue;
+        const buf = await this.fsx.read(it.rel);
+        if (isEncrypted(buf) || looksInjected(buf.subarray(0, 4096))) continue;
+        const text = fromUtf8(buf);
+        const now = v.getViewData();
+        if (now === text) continue;
+        if (now !== it.text) {
+          this.log(`"${it.rel}" was being edited during the sync: the editor keeps your text`);
+          continue;
+        }
+        v.data = text;
+        v.setViewData(text, false);
+        n++;
+      } catch (e) {
+        console.error('[Vault Lock] reload open note after sync', it.rel, e);
+      }
+    }
+    if (n) this.log(`${n} open note(s) now show what the sync brought`);
+    return n;
   }
 
   // Deletes "(conflict …)" copies whose content is identical to the original note.

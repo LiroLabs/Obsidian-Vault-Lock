@@ -458,3 +458,8 @@ body.is-phone .vault-lock-storage-list {
   color: var(--text-accent);
   font-variant-numeric: tabular-nums;
 }
+
+/* 2.1.12: a question asked from the settings, drawn inside the settings window (phones and tablets) */
+.vault-lock-ask-in-settings {
+  background: var(--background-primary);
+}

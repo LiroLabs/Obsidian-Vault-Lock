@@ -8253,12 +8253,16 @@ class VaultLockPlugin extends Plugin {
       // In the window you are using: the settings can be a window of their own (Obsidian 1.15), and a
       // question drawn in the main window would stay hidden behind it.
       const doc = o.doc || this.askDoc || this.activeDoc();
+      // 2.1.12: with Obsidian's settings open as a window inside the app (phones and tablets always), the
+      // question goes inside it. Drawn outside, Obsidian kept the focus in the settings and the text field
+      // could not be typed in (on the iPhone, "Rename this device" sent the old name: it looked like "Cancel").
+      const host = doc === document ? this.settingsHost() : null;
       let wrap = null;
       let box;
-      if (doc === document) {
+      if (doc === document && !host) {
         box = this.overlayBox();
       } else {
-        wrap = doc.body.createDiv({ cls: 'vault-lock-overlay vault-lock-ask-window' });
+        wrap = (host || doc.body).createDiv({ cls: 'vault-lock-overlay vault-lock-ask-window' + (host ? ' vault-lock-ask-in-settings' : '') });
         box = wrap.createDiv({ cls: 'vault-lock-box' });
         wrap.addEventListener('keydown', (e) => {
           if (e.key === 'Enter' && submit && !(e.target && e.target.tagName === 'TEXTAREA')) {
@@ -8326,6 +8330,16 @@ class VaultLockPlugin extends Plugin {
       if (!wrap) this.overlaySubmit = submit;
       if (input) setTimeout(() => { try { input.focus(); } catch (_) { /* ignore */ } }, 50);
     });
+  }
+
+  // 2.1.12: the settings window, when it is open inside the main window (a modal); otherwise null.
+  settingsHost() {
+    try {
+      const s = this.app && this.app.setting;
+      const el = s && s.containerEl;
+      if (el && el.isConnected && el.ownerDocument === document) return el;
+    } catch (_) { /* ignore */ }
+    return null;
   }
 
   // The document of the window you are using (Obsidian's activeDocument; the main one otherwise).

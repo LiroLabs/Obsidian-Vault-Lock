@@ -1,6 +1,10 @@
-# Vault Lock 2.1.11 — installation and usage
+# Vault Lock 2.1.12 — installation and usage
 
 *by LiroLabs*
+
+## What's new in 2.1.12
+
+- **Questions asked from the settings can be typed in on the iPhone.** On phones and tablets Obsidian's settings are a window inside the app, and the questions were drawn outside it: Obsidian kept the focus in the settings, so the text field could not be typed in, and "Rename this device" sent the old name (it looked like "Cancel"). Now a question asked with the settings open is drawn inside them. The same applies to the other questions with a text field or checkboxes asked from the settings.
 
 ## What's new in 2.1.11
 

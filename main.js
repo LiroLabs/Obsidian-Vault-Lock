@@ -7775,6 +7775,12 @@ class VaultLockPlugin extends Plugin {
 
   // Changes a field of a device entry (it travels to GitHub on the next sync).
   setDeviceField(e, f, v) {
+    // 2.1.11: while a question was open (rename this device…), the devices table may have been replaced by a
+    // fresh copy (a sync, or the storage measured when the settings open; on a phone that takes seconds).
+    // The change then went to the old entry and was lost ("Rename" acted like "Cancel"): it goes to the current one.
+    const id = this.devIdMap().get(e);
+    const live = id && (this.settings.github.devices || {})[id];
+    if (live && live !== e) e = live;
     e[f] = v;
     e[f + 'T'] = Math.max(Date.now(), (e[f + 'T'] || 0) + 1);
     this.changeSeq++;
@@ -7883,11 +7889,21 @@ class VaultLockPlugin extends Plugin {
   myDevice() {
     const g = this.settings.github;
     const e = g.deviceId && (g.devices || {})[g.deviceId];
+    if (e) this.devIdMap().set(e, g.deviceId);
     return e && !e.removed ? e : null;
   }
 
   activeDevices() {
-    return Object.entries(this.settings.github.devices || {}).filter(([, e]) => !e.removed);
+    const out = Object.entries(this.settings.github.devices || {}).filter(([, e]) => !e.removed);
+    const m = this.devIdMap();
+    for (const [id, e] of out) m.set(e, id);
+    return out;
+  }
+
+  // 2.1.11: which device each entry handed out belongs to (see setDeviceField).
+  devIdMap() {
+    if (!this.devIds) this.devIds = new WeakMap();
+    return this.devIds;
   }
 
   deviceName(id) {
@@ -10539,8 +10555,9 @@ class VaultLockSettingTab extends PluginSettingTab {
     if (!me) return;
     const nm = await p.askDeviceName({ rename: true, title: 'Rename this device', value: me.name });
     p.endQuestions();
-    if (!nm || !nm.name || nm.name === me.name) return;
-    p.setDeviceField(me, 'name', nm.name);
+    const now = p.myDevice() || me; // 2.1.11: the table may have been refreshed meanwhile
+    if (!nm || !nm.name || nm.name === now.name) return;
+    p.setDeviceField(now, 'name', nm.name);
     return this.afterRuleChange();
   }
 

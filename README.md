@@ -1,6 +1,21 @@
-# Vault Lock 2.1.12 — installation and usage
+# Vault Lock 2.1.14 — installation and usage
 
 *by LiroLabs*
+
+## What's new in 2.1.14
+
+- **Renaming several big folders on one device no longer stops the others.** On the other devices it looked like a mass deletion ("… of your … synced files are missing on GitHub. For safety, nothing was deleted or synced"). Now the files that are on GitHub under the new name of their folder do not count as missing. A real mass deletion is still stopped. Install it on the other devices before syncing them.
+- The notice about renamed folders is shown once, not twice.
+
+## What's new in 2.1.13
+
+- **Renaming a folder no longer damages `data.json`.** Renaming a folder with many notes saved the settings once per note, all at the same time and through the same temporary file. If Obsidian closed meanwhile, two saves could end up mixed ("failed to read JSON … Unexpected non-whitespace character after JSON"). Now there is one save at a time, and the ones that wait share the next one.
+- **Settings recovered from the spare copy are announced.** When `data.json` cannot be read, Vault Lock uses `data.backup.json`, as before, but now it says so: that copy can be from before your last change to the folder rules. A renamed folder also updates the spare copy right away.
+- **Folders renamed outside Obsidian are recognized** (in the file explorer, with Obsidian closed, or with the settings back from an older copy). If a first-level folder is gone and a new one has the same notes, it is the same folder: its rules, on every device, and its dates follow the new name, and it is not asked about as a new one. For a folder "Only on this device", the same name written differently (`1-Work`, `1_Work`) is enough, so it is not uploaded.
+- **"Folders encrypted locally", "Folders not encrypted locally" and "Private folders" follow a renamed folder.** Until now they kept the old name, so the renamed folder stopped being encrypted on this device.
+- **New folders are not ticked for upload** when a folder that was "Only on this device" has gone missing: the question says which one.
+- **Devices table:** clicking GitHub on a folder waiting to be uploaded (⏳) lets you keep it only on this device (the click did nothing). Clicking a folder "Only on this device" that is no longer here lets you say its new name or remove the rule.
+- Renaming a folder no longer loses the record of its local backup copies.
 
 ## What's new in 2.1.12
 

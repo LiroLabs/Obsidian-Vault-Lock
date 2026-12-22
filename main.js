@@ -2499,16 +2499,46 @@ class VaultLockPlugin extends Plugin {
     return (this.manifest && this.manifest.dir) || `${this.app.vault.configDir || '.obsidian'}/plugins/vault-lock-crypt`;
   }
 
-  async writeSettingsFile(data) {
+  // 2.1.13: one save at a time. Renaming a folder saves once per note, and all those saves wrote the same
+  // temporary file at once: a short one over a long one left the end of the long one behind ("Unexpected
+  // non-whitespace character after JSON"). Now, while one runs, the others share the next one, which writes the
+  // settings as they are when it starts: whoever waits for it knows its change is in the file.
+  writeSettingsFile(data) {
+    this.settingsToSave = data;
+    if (this.settingsNext) return this.settingsNext;
+    const run = (this.settingsRun || Promise.resolve()).catch(() => {}).then(() => {
+      this.settingsNext = null;
+      return this.writeSettingsNow(this.settingsToSave);
+    });
+    this.settingsNext = run;
+    this.settingsRun = run;
+    return run;
+  }
+
+  async writeSettingsNow(data) {
     const text = JSON.stringify(data, null, 2);
     const dir = this.pluginDir();
+    const epoch = this.settingsEpoch || 0;
     let written = false;
     if (fs && this.fsx && this.fsx.isNode) {
       try {
         const abs = this.fsx.abs(dir + '/data.json');
         const tmp = abs + TMP_EXT;
         await fs.promises.writeFile(tmp, text);
-        await fs.promises.rename(tmp, abs);
+        for (let i = 0; ; i++) {
+          // the window is closing and saved newer settings meanwhile (emergencyLock): this copy is not put over them
+          if ((this.settingsEpoch || 0) !== epoch) {
+            try { await fs.promises.unlink(tmp); } catch (_) { /* ignore */ }
+            return;
+          }
+          try {
+            await fs.promises.rename(tmp, abs);
+            break;
+          } catch (e) {
+            if (i >= 5) throw e;
+            await sleep(100 * (i + 1)); // Windows: the file is open for a moment (antivirus, search index)
+          }
+        }
         written = true;
       } catch (e) {
         this.log('data.json: atomic save failed, saving the usual way: ' + e.message);
@@ -2535,10 +2565,23 @@ class VaultLockPlugin extends Plugin {
       if (j && typeof j === 'object' && !Array.isArray(j)) {
         console.warn('[Vault Lock] data.json could not be read: using its spare copy (data.backup.json)');
         this.settingsRecovered = true;
+        try { this.settingsSpareT = (await a.stat(dir + '/' + SETTINGS_BACKUP_FILE)).mtime; } catch (_) { /* ignore */ }
         return j;
       }
     } catch (_) { /* no spare copy */ }
     return d;
+  }
+
+  // 2.1.13: the settings came from the spare copy: it is said (it was silent), because the copy can be from before
+  // the last change of the folder rules, and data.json is written again.
+  async tellRecovered() {
+    if (!this.settingsRecovered || this.recoveredTold) return;
+    this.recoveredTold = true;
+    const t = this.settingsSpareT ? ' of ' + new Date(this.settingsSpareT).toLocaleString() : '';
+    this.log(`data.json was damaged: settings taken from the spare copy${t}`);
+    new Notice(`Vault Lock: its settings file (data.json) was damaged and the spare copy${t} was used. Your notes are not affected. ` +
+      'Before the next sync, check the folder rules in Settings → Vault Lock → Sync with GitHub, and the folders encrypted locally.', 0);
+    try { await this.saveSettings(); } catch (e) { this.log('settings not saved: ' + e.message); }
   }
 
   // 2.1.7: ask for the password already in onload? Only when startup() will ask for it whatever it finds: local
@@ -2749,6 +2792,7 @@ class VaultLockPlugin extends Plugin {
       (this.earlyPrompt ? ' (the password screen was already up)' : ''));
     try {
       await this.startupInner();
+      await this.tellRecovered();
     } finally {
       this.startupRun = null;
       if (this.startupResolve) this.startupResolve();
@@ -2946,8 +2990,10 @@ class VaultLockPlugin extends Plugin {
       const dir = (this.manifest && this.manifest.dir) || `${this.app.vault.configDir}/plugins/vault-lock-crypt`;
       // written whole or not at all (2.1.1): the window may be destroyed while this runs
       const abs = this.fsx.abs(dir + '/data.json');
-      fs.writeFileSync(abs + TMP_EXT, JSON.stringify(this.settings, null, 2));
-      fs.renameSync(abs + TMP_EXT, abs);
+      // (2.1.13: with a temporary file of its own: a normal save may be halfway through the other one)
+      fs.writeFileSync(abs + '.quit' + TMP_EXT, JSON.stringify(this.settings, null, 2));
+      fs.renameSync(abs + '.quit' + TMP_EXT, abs);
+      this.settingsEpoch = (this.settingsEpoch || 0) + 1;
     } catch (_) { /* ignore */ }
     const t0 = Date.now();
     const views = new Map();
@@ -6107,7 +6153,15 @@ class VaultLockPlugin extends Plugin {
   }
 
   // A note (or folder) renamed or moved: its copy goes with it.
-  async moveBackups(oldPath, newPath) {
+  // 2.1.13: one rename after another. Renaming a folder arrives as one change for the folder and one for each
+  // note in it: at the same time, two of them moved the same copy and its record was lost.
+  moveBackups(oldPath, newPath) {
+    const run = (this.moveRun || Promise.resolve()).catch(() => {}).then(() => this.moveBackupsNow(oldPath, newPath));
+    this.moveRun = run;
+    return run;
+  }
+
+  async moveBackupsNow(oldPath, newPath) {
     const map = this.settings.backupShas;
     if (!map || !oldPath || !newPath || oldPath === newPath) return 0;
     const moves = [];
@@ -6121,6 +6175,7 @@ class VaultLockPlugin extends Plugin {
           await this.fsx.rename(this.backupPath(a), this.backupPath(b));
           await this.pruneBackupDirs(this.backupPath(a));
         }
+        if (!(a in map)) continue; // deleted meanwhile
         map[b] = map[a]; // encrypted for the old path: rewritten the next time the note is encrypted
         delete map[a];
       } catch (e) {
@@ -6835,6 +6890,8 @@ class VaultLockPlugin extends Plugin {
       this.migrateExcluded(remoteAll);
       g.remoteFolders = VaultLockPlugin.rootsOf([...remoteAll]);
       g.allowedNew = (g.allowedNew || []).filter((r) => !listHas(g.remoteFolders, r));
+      // 2.1.13: before looking for new folders, and before any rule is applied
+      if ((await this.followMissedRenames()).length) pushCfg = true;
       // "Only on this device", just set: its files on GitHub are deleted in this sync
       const meDev = this.myDevice();
       let onlyPend = meDev ? meDev.onlyOn.filter((p) => !listHas(g.onlyOnDone, p)) : [];
@@ -6966,10 +7023,15 @@ class VaultLockPlugin extends Plugin {
 
       // Safety net: if suddenly more than half of the files are missing on GitHub, nothing is deleted
       // on this device (it may be a repository emptied by hand, not real deletions).
+      // 2.1.14: the files of a folder renamed on another device do not count: they are on GitHub under the new name.
+      // Renaming several big folders looked like a mass deletion, and the other devices refused to sync.
       const syncedCount = Object.keys(base).length;
-      if (toDeleteLocal.length > 10 && toDeleteLocal.length > syncedCount * 0.5) {
+      const renamedAway = VaultLockPlugin.renamedOnGitHub(toDeleteLocal, [...remote.keys()].filter((p) => !base[p]));
+      if (renamedAway.pairs.length) this.log(`folders renamed on another device: ${renamedAway.pairs.map(([a, b]) => `${a} → ${b}`).join(', ')}`);
+      const lostCount = toDeleteLocal.length - renamedAway.n;
+      if (lostCount > 10 && lostCount > syncedCount * 0.5) {
         throw new Error(
-          `${toDeleteLocal.length} of your ${syncedCount} synced files are missing on GitHub. For safety, nothing was deleted or synced. ` +
+          `${lostCount} of your ${syncedCount} synced files are missing on GitHub. For safety, nothing was deleted or synced. ` +
             'If you really deleted them on another device, delete them here by hand too. If you emptied or changed the repository, click "Restart sync" in Settings → Vault Lock.'
         );
       }
@@ -7955,6 +8017,38 @@ class VaultLockPlugin extends Plugin {
     ];
   }
 
+  // 2.1.14: which first-level folders of the files missing on GitHub are there under another name: at least 80 %
+  // of the missing files of the folder (and 3 or more, unless the names are alike: 1-Work, 1_Work) have arrived
+  // inside one new folder, with the same path in it. n: how many missing files that explains.
+  static renamedOnGitHub(missing, arrived) {
+    const group = (paths) => {
+      const m = new Map();
+      for (const p of paths) {
+        const i = p.indexOf('/');
+        if (i <= 0) continue;
+        const r = p.slice(0, i);
+        if (!m.has(r)) m.set(r, new Set());
+        m.get(r).add(p.slice(i + 1));
+      }
+      return m;
+    };
+    const plain = (x) => x.toLowerCase().replace(/[^\p{L}\p{N}]/gu, '');
+    const news = group(arrived);
+    const pairs = [];
+    let n = 0;
+    for (const [old, inside] of group(missing)) {
+      let best = null;
+      for (const [r, rel] of news) {
+        if (pairs.some(([, b]) => b === r)) continue;
+        let hits = 0;
+        for (const x of inside) if (rel.has(x)) hits++;
+        if (hits >= (plain(r) === plain(old) ? 1 : 3) && hits >= inside.size * 0.8 && (!best || hits > best.hits)) best = { r, hits };
+      }
+      if (best) { pairs.push([old, best.r]); n += best.hits; }
+    }
+    return { pairs, n };
+  }
+
   // First-level folders of a list of paths (hidden ones aside).
   static rootsOf(paths) {
     const m = new Map();
@@ -8027,6 +8121,24 @@ class VaultLockPlugin extends Plugin {
       const nl = map(g[k]);
       if (JSON.stringify(nl) !== JSON.stringify(g[k] || [])) { g[k] = nl; changed = true; }
     }
+    // 2.1.13: the folders of this device's local encryption too. Until 2.1.12 they kept the old name, and the
+    // renamed folder stopped being encrypted on this device (or being private) without a word.
+    const s = this.settings;
+    const uniq = (l) => l.filter((x, i) => l.findIndex((y) => y.toLowerCase() === x.toLowerCase()) === i);
+    for (const k of ['encryptFolders', 'excludeEncrypt', 'privateLocal']) {
+      const nl = uniq(map(s[k]));
+      if (JSON.stringify(nl) !== JSON.stringify(s[k] || [])) { s[k] = nl; changed = true; }
+    }
+    if ((s.encryptFolders || []).length) {
+      // a private folder moved out of the folders encrypted locally stays encrypted
+      for (const x of s.privateLocal || []) {
+        if (VaultLockPlugin.inFolders(x, [np]) && !VaultLockPlugin.inFolders(x, s.encryptFolders)) { s.encryptFolders = [...s.encryptFolders, x]; changed = true; }
+      }
+    }
+    {
+      const nl = uniq(map(g.privateFolders));
+      if (JSON.stringify(nl) !== JSON.stringify(g.privateFolders || [])) { g.privateFolders = nl; this.markRepoConfigChanged(); changed = true; }
+    }
     // a synced first-level folder with a new name is not a new folder: it is uploaded without asking
     if (!np.includes('/') && !oldPath.includes('/')) {
       const known = listHas(g.remoteFolders, oldPath) || VaultLockPlugin.rootsOf(Object.keys(g.syncedShas || {})).some((r) => r.toLowerCase() === lo);
@@ -8036,9 +8148,75 @@ class VaultLockPlugin extends Plugin {
     }
     if (changed) {
       this.log(`folder rules follow the renamed folder: ${oldPath} → ${np}`);
+      this.lastSettingsBackup = 0; // 2.1.13: also in the spare copy now, not in up to 5 minutes
       this.saveSettings();
       this.refreshSettingTab();
     }
+  }
+
+  // 2.1.13: first-level folders renamed without Obsidian telling (in the file explorer, with Obsidian closed, or
+  // with the settings back from a spare copy older than the rename). The old one has no files left here and the
+  // new one, not on GitHub yet, has the same notes inside: it is the same folder, so the rules and the dates
+  // follow it, and it is not asked about as a new one. For a folder "Only on this device", the same name written
+  // differently (1-Work, 1_Work) is enough: a mistake there only leaves a folder without uploading.
+  async followMissedRenames() {
+    const g = this.settings.github;
+    const s = this.settings;
+    const me = this.myDevice();
+    const byRoot = new Map(); // first-level folder (lower case) -> { name, rel: paths inside it }
+    for (const f of await this.listFiles()) {
+      const i = f.indexOf('/');
+      if (i <= 0 || f[0] === '.') continue;
+      const k = f.slice(0, i).toLowerCase();
+      if (!byRoot.has(k)) byRoot.set(k, { name: f.slice(0, i), rel: new Set() });
+      byRoot.get(k).rel.add(f.slice(i + 1));
+    }
+    const recs = [g.syncedShas, s.ctimes, s.backupShas].map((m) => Object.keys(m || {}));
+    const synced = VaultLockPlugin.rootsOf(recs[0]);
+    const only = me ? me.onlyOn.map((p) => p.split('/')[0]) : [];
+    const absent = [...(me ? me.notOn : []), ...this.othersOnly()]; // not here because of a rule: not renamed
+    const olds = [...new Map([...only, ...synced].map((x) => [x.toLowerCase(), x])).values()]
+      .filter((r) => !byRoot.has(r.toLowerCase()) && !listHas(absent, r));
+    const news = [...byRoot.values()].filter((n) => !listHas(g.remoteFolders, n.name) && !listHas(synced, n.name) &&
+      !(me && listHas(me.onlyOn, n.name)) && !listHas(absent, n.name));
+    if (!olds.length || !news.length) return [];
+    const plain = (x) => x.toLowerCase().replace(/[^\p{L}\p{N}]/gu, '');
+    const same = (old, n) => {
+      const alike = plain(old) === plain(n.name);
+      if (alike && listHas(only, old)) return true;
+      const pre = old.toLowerCase() + '/';
+      return recs.some((keys) => {
+        const inside = keys.filter((k) => k.toLowerCase().startsWith(pre)).map((k) => k.slice(pre.length));
+        const hits = inside.filter((r) => n.rel.has(r)).length;
+        return hits >= (alike ? 1 : 3) && hits >= inside.length * 0.8;
+      });
+    };
+    const done = [];
+    for (const old of olds) {
+      const cand = news.filter((n) => !done.some((d) => d[1] === n.name) && same(old, n));
+      const best = cand.length > 1 ? cand.filter((n) => plain(n.name) === plain(old)) : cand;
+      if (best.length !== 1) continue; // none, or not clear which one: asked as a new folder
+      const np = best[0].name;
+      this.log(`"${old}" is no longer here and "${np}" has its notes: treated as renamed`);
+      this.followRename({ path: np, children: [] }, old);
+      if (me && listHas((this.myDevice() || me).onlyOn, np)) g.allowedNew = listWithout(g.allowedNew, np);
+      g.heldNew = listWithout(g.heldNew, np);
+      this.onVaultRename({ path: np }, old);
+      await this.moveBackups(old, np);
+      done.push([old, np]);
+    }
+    // 2.1.14: told once (it is checked when asking the questions and again in the sync itself)
+    if (!this.renamesTold) this.renamesTold = new Set();
+    const fresh = done.filter((d) => !this.renamesTold.has(d.join('\n')));
+    if (fresh.length) {
+      for (const d of fresh) this.renamesTold.add(d.join('\n'));
+      const kept = fresh.filter(([, np]) => listHas((this.myDevice() || { onlyOn: [] }).onlyOn, np)).map(([, np]) => `"${np}"`);
+      new Notice(`Vault Lock: renamed folder${fresh.length > 1 ? 's' : ''} recognized: ${fresh.map(([a, b]) => `"${a}" → "${b}"`).join(', ')}. The folder rules follow the new name` +
+        (kept.length ? `; ${kept.join(', ')} still only on this device.` : '.'), 15000);
+      await this.saveSettings();
+      this.refreshSettingTab();
+    }
+    return done;
   }
 
   // A folder that is not synced on this device cannot be created here with that name (rule of the
@@ -8510,9 +8688,20 @@ class VaultLockPlugin extends Plugin {
   }
 
   // New first-level folders of this device: uploaded, or only on this device.
+  // 2.1.13: this device's "Only on this device" folders that are no longer here (renamed outside Obsidian, or
+  // with the rules back from an older spare copy).
+  async missingOnly() {
+    const me = this.myDevice();
+    if (!me || !me.onlyOn.length) return [];
+    const files = await this.listFiles();
+    return me.onlyOn.filter((p) => !files.some((f) => VaultLockPlugin.inFolders(f, [p])));
+  }
+
   async askNewFolders(roots) {
     const g = this.settings.github;
     const me = this.myDevice();
+    let gone = [];
+    try { gone = await this.missingOnly(); } catch (_) { /* ignore */ }
     const r = await this.askScreen({
       icon: '🆕',
       title: 'New folders on this device',
@@ -8520,7 +8709,11 @@ class VaultLockPlugin extends Plugin {
         'Ticked folders are uploaded to GitHub and reach your other devices.',
         'Unticked folders stay only on this device: they are never uploaded.',
       ],
-      items: roots.map((p) => ({ key: p, label: p, checked: true })),
+      ...(gone.length ? {
+        warn: `${gone.map((p) => `"${p}"`).join(', ')} ${gone.length > 1 ? 'were' : 'was'} only on this device and ${gone.length > 1 ? 'are' : 'is'} no longer here. ` +
+          'If one of these folders is that one with a new name, leave it unticked: ticked, it would be uploaded.',
+      } : {}),
+      items: roots.map((p) => ({ key: p, label: p, checked: !gone.length })),
       onText: '☁️ Upload to GitHub',
       offText: '💻 Only on this device',
       buttons: [
@@ -8773,6 +8966,7 @@ class VaultLockPlugin extends Plugin {
       if (req.length) changed = (await this.confirmNotOnHere(req, false)) || changed;
       const oo = this.othersOnlyPendingNames();
       if (oo.length) changed = (await this.confirmOthersOnly(oo)) || changed;
+      try { if ((await this.followMissedRenames()).length) changed = true; } catch (e) { this.log('renamed folders not checked: ' + e.message); }
       let fresh = [];
       try { fresh = this.newRootsAmong(VaultLockPlugin.rootsOf(await this.listFiles()), g.remoteFolders || []); } catch (_) { /* ignore */ }
       const roots = [...new Map([...(g.heldNew || []), ...fresh].map((x) => [x.toLowerCase(), x])).values()];
@@ -10487,6 +10681,7 @@ class VaultLockSettingTab extends PluginSettingTab {
     if (owner && owner !== g.deviceId) return new Notice(`Vault Lock: "${path}" is only on ${p.deviceName(owner)}: only that device can change it.`, 8000);
     if (owner === g.deviceId) {
       if (!listHas(me.onlyOn, path)) return new Notice('Vault Lock: that rule is set on a parent folder; change it there.', 8000);
+      if (listHas(await p.missingOnly(), path)) return this.askMissingOnly(path);
       const others = p.activeDevices().filter(([id]) => id !== g.deviceId).map(([, e]) => e.name);
       const r = await p.askScreen({
         icon: '☁️',
@@ -10501,7 +10696,8 @@ class VaultLockSettingTab extends PluginSettingTab {
       if (!path.includes('/') && !listHas(g.allowedNew, path)) g.allowedNew = [...(g.allowedNew || []), path];
       return this.afterRuleChange();
     }
-    if (cell.s !== '✓') return;
+    // 2.1.13: also on a folder waiting to be uploaded (⏳): until 2.1.12 the click did nothing
+    if (cell.s !== '✓' && !VaultLockPlugin.inFolders(path, g.allowedNew)) return;
     if (VaultLockPlugin.inFolders(path, me.notOn)) return new Notice(`Vault Lock: "${path}" is not on this device, so it cannot be only on it.`, 8000);
     const conflict = p.activeDevices().find(([id, e]) => id !== g.deviceId && e.onlyOn.some((x) => VaultLockPlugin.inFolders(x, [path])));
     if (conflict) return new Notice(`Vault Lock: part of "${path}" is only on ${conflict[1].name}.`, 8000);
@@ -10524,6 +10720,48 @@ class VaultLockSettingTab extends PluginSettingTab {
     p.setDeviceField(me, 'onlyOn', [...me.onlyOn, path]);
     g.onlyOnDone = listWithout(g.onlyOnDone, path);
     g.allowedNew = listWithout(g.allowedNew, path);
+    return this.afterRuleChange();
+  }
+
+  // 2.1.13: a rule "Only on this device" for a folder that is no longer here: it was renamed (the rule goes to
+  // the new name, as when renaming it in Obsidian) or it no longer exists (the rule is removed).
+  async askMissingOnly(path) {
+    const p = this.plugin;
+    const g = p.settings.github;
+    const cut = path.indexOf('/');
+    const root = cut < 0 ? path : path.slice(0, cut);
+    const rest = cut < 0 ? '' : path.slice(cut); // a subfolder: the renamed one can be its first-level folder
+    const files = await p.listFiles();
+    const cand = [...new Map([...(g.allowedNew || []), ...(g.heldNew || [])].map((x) => [x.toLowerCase(), x + rest])).values()]
+      .filter((x) => !this.onlyOwner(x) && files.some((f) => VaultLockPlugin.inFolders(f, [x])));
+    const plain = (x) => x.toLowerCase().replace(/[^\p{L}\p{N}]/gu, '');
+    cand.sort((a, b) => (plain(b) === plain(path)) - (plain(a) === plain(path)));
+    const r = await p.askScreen({
+      icon: '📁',
+      title: `"${path}" is no longer on this device`,
+      text: [
+        'It has the rule "Only on this device".',
+        cand.length ? 'If you renamed it, choose its new name: the rule goes to it, and it is not uploaded to GitHub.' : 'If it no longer exists, remove the rule.',
+      ],
+      buttons: [
+        ...cand.slice(0, 4).map((x, i) => ({ text: `It is now "${x}"`, value: 'to:' + x, cta: i === 0 })),
+        { text: 'Remove the rule', value: 'drop', warning: true },
+        { text: 'Cancel', value: 'no' },
+      ],
+    });
+    if (r.value !== 'superseded') p.endQuestions();
+    if (String(r.value).startsWith('to:')) {
+      const to = r.value.slice(3);
+      p.followRename({ path: rest ? to.slice(0, to.length - rest.length) : to, children: [] }, root);
+      g.allowedNew = listWithout(g.allowedNew, to);
+      g.heldNew = listWithout(g.heldNew, to);
+      new Notice(`Vault Lock: "${to}" is now only on this device. It is not uploaded to GitHub.`, 8000);
+    } else if (r.value === 'drop') {
+      const me = p.myDevice();
+      p.setDeviceField(me, 'onlyOn', listWithout(me.onlyOn, path));
+      g.onlyOnDone = listWithout(g.onlyOnDone, path);
+      g.tableRows = listWithout(g.tableRows, path);
+    } else return;
     return this.afterRuleChange();
   }
 

@@ -100,6 +100,10 @@ const OTHER_KEY = 'encrypted with another key (password changed on another devic
 const TMP_EXT = '.vaultlock-tmp';
 const SETTINGS_BACKUP_FILE = 'data.backup.json'; // 2.1.1: spare copy of data.json
 const SETTINGS_BACKUP_EVERY = 5 * 60 * 1000;
+const GATE_MOBILE = 6 * 1024 * 1024; // 2.1.15: bytes of files handled at the same time in a sync
+const GATE_DESKTOP = 96 * 1024 * 1024;
+const SYNC_MARK = 'vault-lock-sync-mark'; // 2.1.15: how far the running sync has got (in Obsidian's storage for this vault)
+const CHECKPOINT_MS = 15000; // 2.1.15: what a sync has compared is saved this often
 const VERIFIER_TEXT = 'VAULT-LOCK-OK';
 const INIT_FILE = '.vault-lock-init';
 const OLD_TFA_FILE = '.vaultlock-2fa'; // 2FA settings of versions before 2.0 (2FA was removed): deleted
@@ -474,6 +478,32 @@ async function runPool(items, n, fn) {
     }
   });
   await Promise.all(workers);
+}
+
+// 2.1.15: limits how many bytes of files are in memory at the same time (a file larger than the limit goes alone).
+// On a phone, several big attachments at once (each one several times in memory: encrypted, base64, JSON) made
+// iOS close Obsidian in the middle of a sync, and it started again from the beginning.
+class ByteGate {
+  constructor(max) { this.max = max; this.used = 0; this.n = 0; this.queue = []; }
+
+  async run(bytes, fn) {
+    const b = Math.max(0, Number(bytes) || 0);
+    if (this.queue.length || (this.n && this.used + b > this.max)) await new Promise((go) => this.queue.push({ b, go }));
+    else this.take(b);
+    try {
+      return await fn();
+    } finally {
+      this.used -= b;
+      this.n--;
+      while (this.queue.length && (!this.n || this.used + this.queue[0].b <= this.max)) {
+        const x = this.queue.shift();
+        this.take(x.b);
+        x.go();
+      }
+    }
+  }
+
+  take(b) { this.used += b; this.n++; }
 }
 
 // ---------------------------------------------------------------------------
@@ -3077,12 +3107,7 @@ class VaultLockPlugin extends Plugin {
     const st = f && f.stat;
     if (!c || !st || c.s !== st.size || Math.abs(c.m - st.mtime) >= 1) return false;
     delete cache[f.path];
-    if (!this.saveTimer) {
-      this.saveTimer = setTimeout(() => {
-        this.saveTimer = null;
-        this.saveSettings();
-      }, 2000);
-    }
+    this.saveSoon();
     return true;
   }
 
@@ -3860,6 +3885,14 @@ class VaultLockPlugin extends Plugin {
         cls: 'vault-lock-info',
         text: g.lastSync ? 'Last sync with GitHub: ' + new Date(g.lastSync).toLocaleString() + '.' : 'Not synced with GitHub yet.',
       });
+      const mark = this.interruptedSync();
+      if (mark) {
+        box.createEl('p', {
+          cls: 'vault-lock-warning',
+          text: `The last sync did not finish: it stopped at "${mark.at}" (${new Date(mark.t).toLocaleTimeString()}). ` +
+            'Syncing again goes on from there. Keep Obsidian open and the screen on until it ends.',
+        });
+      }
       const btns = box.createDiv({ cls: 'vault-lock-buttons vault-lock-quick' });
       const quick = btns.createEl('button', { cls: 'mod-cta', text: '⚡ Quick access' });
       const sync = btns.createEl('button', { text: '🔄 Sync and access' });
@@ -5622,8 +5655,19 @@ class VaultLockPlugin extends Plugin {
 
   // A file that comes back encrypted while the vault is open (restored from the trash, copied from a
   // backup) is decrypted like the rest. Private folders closed, another password or damaged: left as is.
-  async decryptRestored(f) {
-    if (!f || !f.path || f.children || this.status !== 'unlocked' || !this.keys) return;
+  // 2.1.15: one file at a time (a sync that downloads hundreds of files read them all again at once), and never
+  // the ones the plugin itself has just written.
+  decryptRestored(f) {
+    if (!f || !f.path || f.children || this.status !== 'unlocked' || !this.keys) return Promise.resolve();
+    const sw = this.selfWrites.get(f.path);
+    if (sw && Date.now() - sw.t < SELF_WRITE_MS) return Promise.resolve();
+    const run = (this.restoredRun || Promise.resolve()).catch(() => {}).then(() => this.decryptRestoredNow(f));
+    this.restoredRun = run;
+    return run;
+  }
+
+  async decryptRestoredNow(f) {
+    if (this.status !== 'unlocked' || !this.keys) return;
     const rel = f.path;
     if (SPECIAL.has(rel) || rel.split('/').some((seg) => seg.startsWith('.'))) return;
     if (this.isPrivate(rel) && !this.privateOpen) return;
@@ -6018,6 +6062,15 @@ class VaultLockPlugin extends Plugin {
     }
   }
 
+  // 2.1.15: many changes in a row (a folder renamed or deleted) are saved once, 2 s after the first.
+  saveSoon() {
+    if (this.saveTimer) return;
+    this.saveTimer = setTimeout(() => {
+      this.saveTimer = null;
+      this.saveSettings();
+    }, 2000);
+  }
+
   async saveBackupState() {
     if (!this.backupDirty) return;
     this.backupDirty = false;
@@ -6182,10 +6235,7 @@ class VaultLockPlugin extends Plugin {
         console.error('[Vault Lock] local backup (move)', a, e);
       }
     }
-    if (moves.length) {
-      this.backupDirty = true;
-      await this.saveBackupState();
-    }
+    if (moves.length) this.saveSoon();
     return moves.length;
   }
 
@@ -6201,7 +6251,7 @@ class VaultLockPlugin extends Plugin {
         n++;
       }
     }
-    await this.saveBackupState();
+    if (n) this.saveSoon();
     return n;
   }
 
@@ -6799,8 +6849,9 @@ class VaultLockPlugin extends Plugin {
     let viewSnap = null;
     try { await this.saveOpenViews(); viewSnap = this.snapOpenViews(); } catch (_) { viewSnap = null; }
     const seq0 = this.changeSeq;
-    const say = (t, d, n) => { if (progress) progress(t, d, n); };
+    const say = (t, d, n) => { this.markSync(t); if (progress) progress(t, d, n); };
     const g = this.settings.github;
+    const gate = new ByteGate(this.isMobileLike ? GATE_MOBILE : GATE_DESKTOP);
     try {
       const R = this.repoPath();
       const branch = (g.branch || 'main').trim();
@@ -6909,6 +6960,7 @@ class VaultLockPlugin extends Plugin {
       const forcedDel = onlyPend.length ? [...remote.keys()].filter((p) => VaultLockPlugin.inFolders(p, onlyPend)) : [];
       if (forcedDel.length) this.log(`deleting from GitHub (only on this device): ${onlyPend.join(', ')} — ${forcedDel.length} file(s)`);
       for (const p of [...remote.keys()]) if (this.isSyncExcluded(p)) remote.delete(p);
+      const movedFrom = await this.moveRenamedFolders(remote, say); // 2.1.15
       const encOf = () => true; // everything goes to GitHub encrypted
       const oldIdx = st.idx;
       const newIdx = new Map();
@@ -6934,6 +6986,7 @@ class VaultLockPlugin extends Plugin {
       const pending = new Set(); // local files left alone in this sync (never deleted on GitHub because of it)
       const damagedL = []; // damaged encrypted notes: never uploaded, restored from GitHub after the sync
       let cmpDone = 0;
+      let ckpt = Date.now();
       await runPool(files, IO_PARALLEL, async (rel) => {
         cmpDone++;
         if (cmpDone % 50 === 0 || cmpDone === files.length) say(`Comparing files… ${cmpDone}/${files.length}`, cmpDone, files.length);
@@ -6948,14 +7001,25 @@ class VaultLockPlugin extends Plugin {
             newCache[rel] = c;
             return;
           }
-          const data = await this.ghBytes(rel, want);
-          if (!data) {
+          const l = await gate.run(st && st.size, async () => {
+            const data = await this.ghBytes(rel, want);
+            return data ? gitBlobSha(data) : null;
+          });
+          if (!l) {
             if (this.isPrivate(rel)) pending.add(rel); // plain private note with the folders closed
             return;
           }
-          const l = await gitBlobSha(data);
           local.set(rel, l);
-          if (st) newCache[rel] = { m: st.mtime, s: st.size, l, e: want };
+          if (st) {
+            newCache[rel] = { m: st.mtime, s: st.size, l, e: want };
+            oldCache[rel] = newCache[rel];
+            // 2.1.15: saved from time to time: an interrupted sync does not compare everything again
+            if (this.isMobileLike && Date.now() - ckpt > CHECKPOINT_MS) {
+              ckpt = Date.now();
+              this.settings.shaCache = oldCache;
+              await this.saveSettings();
+            }
+          }
         } catch (e) {
           pending.add(rel); // unreadable now (e.g. another key): left alone
           if (e && e.damaged) damagedL.push(rel);
@@ -7014,6 +7078,8 @@ class VaultLockPlugin extends Plugin {
         } else if (SPECIAL.has(p)) {
           toDownload.push({ path: p, sha: Rsha, target: p }); // the GitHub config wins
         } else {
+          // 2.1.15: a file of a folder renamed on another device: compared with the last sync under its old name
+          if (!b && movedFrom.has(p)) { toDownload.push({ path: p, sha: Rsha, target: p, check: true, lsha: Lsha, b: bget(movedFrom.get(p)), from: movedFrom.get(p) }); continue; }
           // Changed on both sides: compare the content before declaring a conflict.
           toDownload.push({ path: p, sha: Rsha, target: p, check: true, lsha: Lsha, b });
         }
@@ -7047,7 +7113,7 @@ class VaultLockPlugin extends Plugin {
       await runPool(toDownload, 4, async (d) => {
         dn++;
         say(`Downloading from GitHub ${dn}/${toDownload.length}…`, dn, toDownload.length);
-        try {
+        await gate.run(st.sizes.get(st.names.get(d.path)), async () => { try {
           const blob = await this.downloadBlob(R, d.sha);
           const remoteEnc = isEncrypted(blob);
           const why = await this.remoteProblem(d.path, blob, remoteEnc, true);
@@ -7069,13 +7135,17 @@ class VaultLockPlugin extends Plugin {
             try { lp = await this.localPlain(d.path); same = rp !== null && bytesEqual(rp, lp); } catch (_) { /* different */ }
             if (same) { newBase[d.path] = { l: d.lsha, r: d.sha, e: encOf(d.path) }; unchangedP.push(d.path); return; }
             // On GitHub only the encryption changed (for example the key of a private folder), not the content: this device's version wins
-            if (d.b && rp !== null && (await gitBlobSha(ghPad(await encryptBytes(this.keyFor(d.path) || this.keys, d.path, rp)))) === d.b.l) {
+            const was = d.from || d.path; // 2.1.15: its path at the last sync
+            if (d.b && rp !== null && (await gitBlobSha(ghPad(await encryptBytes(this.keyFor(d.path) || this.keys, was, rp)))) === d.b.l) {
               toUpload.push(d.path);
               return;
             }
+            // 2.1.15: renamed on another device and not changed here since the last sync: GitHub's copy is just newer
+            const untouched = !!d.from && !!d.b && lp !== null && rp !== null &&
+              (await gitBlobSha(ghPad(await encryptBytes(this.keyFor(d.path) || this.keys, was, lp)))) === d.b.l;
             // 2.1.6: "Automatically merge": the base is the copy both devices had at the last sync (still on GitHub)
             let mg = null;
-            if (rp !== null && lp !== null && !onlyFieldsDiffer(d.path, rp, lp, free) && canMerge && d.b && d.b.r && /\.md$/i.test(d.path)) {
+            if (!untouched && rp !== null && lp !== null && !onlyFieldsDiffer(d.path, rp, lp, free) && canMerge && d.b && d.b.r && /\.md$/i.test(d.path)) {
               try {
                 const bb = await this.downloadBlob(R, d.b.r);
                 mg = mergeNote(isEncrypted(bb) ? await this.decryptAny(bb) : bb, lp, rp, free);
@@ -7084,7 +7154,9 @@ class VaultLockPlugin extends Plugin {
                 this.log(`"${d.path}" could not be merged: ${e && e.message}`);
               }
             }
-            if (rp !== null && onlyFieldsDiffer(d.path, rp, lp, free)) {
+            if (untouched) {
+              // downloaded below
+            } else if (rp !== null && onlyFieldsDiffer(d.path, rp, lp, free)) {
               // 2.1.6: the two copies differ only in fields such as "updated" or "hash", which Linter and similar
               // plugins rewrite on each device: not a conflict. The copy already on GitHub is kept (below, as a
               // file changed only on GitHub).
@@ -7126,7 +7198,7 @@ class VaultLockPlugin extends Plugin {
           console.error('[Vault Lock] download', d.path, e);
           const b = bget(d.path);
           if (b) newBase[d.path] = b;
-        }
+        } });
       });
 
       for (const p of heal) if (!toUpload.includes(p)) toUpload.push(p);
@@ -7346,6 +7418,7 @@ class VaultLockPlugin extends Plugin {
       if (viewSnap && viewSnap.length) {
         try { await this.refreshSyncedViews(viewSnap); } catch (e) { console.error('[Vault Lock] open notes after sync', e); }
       }
+      this.markSync(null);
       this.syncing = false;
     }
   }
@@ -7848,6 +7921,27 @@ class VaultLockPlugin extends Plugin {
     this.changeSeq++;
   }
 
+  // 2.1.15: how far the running sync has got. If the phone closes Obsidian in the middle, the next start says it.
+  markSync(text) {
+    const now = Date.now();
+    const stage = text ? text.replace(/[\d/]+/g, '') : null; // "Downloading 45/878": the same stage, saved once a second
+    if (text && stage === this.markStage && now - this.markT < 1000) return;
+    this.markStage = stage;
+    this.markT = now;
+    try {
+      if (typeof this.app.saveLocalStorage === 'function') this.app.saveLocalStorage(SYNC_MARK, text ? { t: now, at: text } : null);
+    } catch (_) { /* ignore */ }
+  }
+
+  interruptedSync() {
+    try {
+      const m = typeof this.app.loadLocalStorage === 'function' ? this.app.loadLocalStorage(SYNC_MARK) : null;
+      return m && typeof m === 'object' && m.at ? m : null;
+    } catch (_) {
+      return null;
+    }
+  }
+
   // This device's id is also kept in Obsidian's storage for this vault (outside the plugin folder), so it
   // is recognized again if the plugin's settings are lost (for example, replacing the plugin folder).
   saveDeviceId(id) {
@@ -8015,6 +8109,49 @@ class VaultLockPlugin extends Plugin {
       ...this.myNotOnDone(),
       ...this.othersOnly(),
     ];
+  }
+
+  // 2.1.15: a folder renamed on another device is renamed here too, instead of downloading it again under the new
+  // name and sending the old one to the trash: nothing to download, and the dates of the notes do not change. The
+  // comparison that follows checks every file against GitHub's copy, as always. Returns new path -> old path.
+  async moveRenamedFolders(remote, say) {
+    const from = new Map();
+    const g = this.settings.github;
+    const base = g.syncedShas || {};
+    const missing = Object.keys(base).filter((p) => !remote.has(p) && !this.isSyncExcluded(p));
+    if (!missing.length) return from;
+    const { pairs } = VaultLockPlugin.renamedOnGitHub(missing, [...remote.keys()].filter((p) => !base[p]));
+    if (!pairs.length) return from;
+    const files = await this.listFiles();
+    const have = new Set(files.map((f) => f.toLowerCase()));
+    for (const [old, now] of pairs) {
+      const mine = files.filter((f) => f.startsWith(old + '/'));
+      const to = (f) => now + f.slice(old.length);
+      if (mine.length) {
+        say(`Renaming ${old} → ${now}…`);
+        let whole = false;
+        if (!(await this.fsx.exists(now))) {
+          try { await this.fsx.rename(old, now); whole = true; } catch (e) { this.log(`${old} not renamed in one go: ${e.message}`); }
+        }
+        if (!whole) {
+          // part of the new folder is already here (an interrupted sync): only what is missing is moved, and the
+          // rest of the old folder is removed below as deleted on GitHub
+          for (const f of mine) {
+            if (have.has(to(f).toLowerCase())) continue;
+            try { await this.fsx.rename(f, to(f)); } catch (e) { this.log(`${f} not moved: ${e.message}`); }
+          }
+          try { await this.pruneEmptyDirs(mine); } catch (_) { /* ignore */ }
+        }
+        this.log(`folder renamed on another device: ${old} → ${now} (${mine.length} file(s)${whole ? '' : ', one by one'})`);
+      }
+      // from the last sync, not from what was moved now: an interrupted sync may have moved them already
+      for (const p of Object.keys(base)) if (p.startsWith(old + '/')) from.set(to(p), p);
+      this.followRename({ path: now, children: [] }, old); // this device's own lists (local encryption…)
+      g.allowedNew = listWithout(g.allowedNew, now);
+      this.onVaultRename({ path: now }, old);
+      await this.moveBackups(old, now);
+    }
+    return from;
   }
 
   // 2.1.14: which first-level folders of the files missing on GitHub are there under another name: at least 80 %

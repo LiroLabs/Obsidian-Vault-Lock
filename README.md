@@ -1,6 +1,13 @@
-# Vault Lock 2.1.14 — installation and usage
+# Vault Lock 2.1.15 — installation and usage
 
 *by LiroLabs*
+
+## What's new in 2.1.15
+
+- **A folder renamed on another device is renamed here, not downloaded again.** Until now the renamed folder came down whole and the old one went to the trash. Now the folder already on this device gets the new name, every file is checked against GitHub's copy, and only what really changed is downloaded. The notes keep their dates. A note edited here meanwhile is kept or merged under the new name, and the old folder does not come back.
+- **Large syncs on the phone use much less memory.** Several big attachments at once could make iOS close Obsidian in the middle of a sync, which then started again. Big files now go one at a time.
+- **An interrupted sync goes on from where it was.** What has been compared is saved every few seconds on the phone, and if a sync did not finish, the opening screen says at which step it stopped.
+- Renaming or deleting a folder saves the settings once, also when it has local backup copies.
 
 ## What's new in 2.1.14
 

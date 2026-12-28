@@ -313,6 +313,10 @@ function onlyFieldsDiffer(rel, a, b, fields) {
   return x !== null && x === withoutFields(b, fields);
 }
 const INLINE_MAX = 1024 * 1024;
+// 2.1.16: larger files are left out of the sync (setting maxUploadMB). GitHub refuses very large uploads (422
+// "input was too large"), and a file takes about 1.8 times its size in the request: encrypted text, encoded again.
+const MAX_UPLOAD_MB = 25;
+const tooLargeForGitHub = (e) => !!e && (e.status === 413 || (e.status === 422 && /too large/i.test(e.message || '')));
 const BATCH_BYTES = 4 * 1024 * 1024;
 const BATCH_ENTRIES = 300;
 const MIN_PW = 14; // or a passphrase of 4+ words with at least MIN_PHRASE characters
@@ -1966,6 +1970,7 @@ function defaultSettings() {
     ctimes: {}, // path -> oldest known creation date (createdTime() gives it to templates)
     keepTimes: true, // keep the real modification date (when encrypting, decrypting and syncing)
     conflictFreeFields: CONFLICT_FREE_DEFAULT, // 2.1.6: front matter fields that never cause a conflict (comma-separated)
+    maxUploadMB: MAX_UPLOAD_MB, // 2.1.16: larger files are not uploaded to GitHub from this device (0 = no limit)
     conflictMode: 'merge', // 2.1.6: a note changed on two devices: 'merge' (automatically, if possible) | 'file' (conflict copy)
     lastOpenFiles: [],
     recentFirst: [], // 2.1.8: the most recently modified notes when encrypting: decrypted first on opening
@@ -2009,6 +2014,7 @@ function defaultSettings() {
       othersOnlyDone: [], // folders only on another device whose copies here are already in the trash
       allowedNew: [], // new folders of this device you said to upload (until they are on GitHub)
       heldNew: [], // new folders of this device waiting for your answer (not uploaded)
+      heldBig: [], // 2.1.16: files of this device too large to upload: { p: path, s: size }
       remoteFolders: [], // first-level folders on GitHub at the last sync
       tableRows: [], // extra rows (subfolders) of the devices table
       privateFolders: [], // private folders (repository setting): kept encrypted on every device
@@ -2355,6 +2361,10 @@ class VaultLockPlugin extends Plugin {
     st.quickSyncMinutes = qm >= 1 ? qm : 10;
     if (typeof st.conflictFreeFields !== 'string') st.conflictFreeFields = CONFLICT_FREE_DEFAULT;
     if (!['merge', 'file'].includes(st.conflictMode)) st.conflictMode = 'merge';
+    const mu = Number(st.maxUploadMB);
+    st.maxUploadMB = st.maxUploadMB !== null && mu >= 0 && Number.isFinite(mu) ? Math.round(mu) : MAX_UPLOAD_MB;
+    const hb = this.settings.github.heldBig;
+    this.settings.github.heldBig = Array.isArray(hb) ? hb.filter((x) => x && typeof x.p === 'string' && x.s >= 0) : [];
   }
 
   // 2.1.6: the front matter fields that never cause a conflict on this device.
@@ -5437,7 +5447,9 @@ class VaultLockPlugin extends Plugin {
   async ghOk(method, path, body) {
     const r = await this.gh(method, path, body);
     if (r.status < 200 || r.status >= 300) {
-      throw new Error(`GitHub ${r.status}: ${(r.json && r.json.message) || 'error'}`);
+      const e = new Error(`GitHub ${r.status}: ${(r.json && r.json.message) || 'error'}`);
+      e.status = r.status;
+      throw e;
     }
     return r.json;
   }
@@ -5582,6 +5594,36 @@ class VaultLockPlugin extends Plugin {
         '(ending in a dot or a space, a reserved Windows name, an Obsidian-forbidden character, or the same name with different capitals): ' +
         `${list.slice(0, 5).join(', ')}${list.length > 5 ? '…' : ''}. Rename them on the device that created them.`,
       20000
+    );
+  }
+
+  // 2.1.16: is this file too large to upload? st: its size and date on this device.
+  async tooBigToUpload(rel, st) {
+    if (!st) return false;
+    if (this.bigRefused && this.bigRefused.get(rel) === st.size) return true; // GitHub already refused it in this session
+    const max = (Number(this.settings.maxUploadMB) || 0) * 1048576;
+    if (!max || st.size <= max) return false;
+    // a file encrypted on this device takes a third more than its content, and is not encrypted again to upload it
+    if (st.size * 0.75 <= max) {
+      try { if (isEncrypted(await this.fsx.read(rel))) return false; } catch (_) { /* counted as it is */ }
+    }
+    return true;
+  }
+
+  // Said when the list changes, not on every sync.
+  reportTooBig(big) {
+    const g = this.settings.github;
+    const list = [...big].map(([p, s]) => ({ p, s })).sort((a, b) => (a.p < b.p ? -1 : 1));
+    const key = (l) => l.map((x) => `${x.p}:${x.s}`).join('\n');
+    const before = key(g.heldBig || []);
+    g.heldBig = list;
+    if (!list.length || key(list) === before) return;
+    const names = list.map((x) => `${x.p} (${sizeText(x.s)})`);
+    this.log(`too large for GitHub, not uploaded: ${names.join(', ')}`);
+    new Notice(
+      `Vault Lock: ${list.length} file(s) not uploaded because they are too large: ${names.slice(0, 5).join(', ')}${list.length > 5 ? '…' : ''}. ` +
+        'They stay on this device and everything else is synced. The limit is in Settings → Vault Lock → Sync with GitHub.',
+      15000
     );
   }
 
@@ -6984,6 +7026,7 @@ class VaultLockPlugin extends Plugin {
       const oldCache = this.settings.shaCache || {};
       const newCache = {};
       const pending = new Set(); // local files left alone in this sync (never deleted on GitHub because of it)
+      const big = new Map(); // 2.1.16: files too large to upload -> size: left alone, and never deleted on GitHub because of it
       const damagedL = []; // damaged encrypted notes: never uploaded, restored from GitHub after the sync
       let cmpDone = 0;
       let ckpt = Date.now();
@@ -6999,6 +7042,11 @@ class VaultLockPlugin extends Plugin {
           if (st && c && c.m === st.mtime && c.s === st.size && (c.e !== false) === want) {
             local.set(rel, c.l); // unchanged since last time: not re-read
             newCache[rel] = c;
+            return;
+          }
+          // 2.1.16: a file GitHub does not have and will not get: not even read
+          if (!remote.has(rel) && !(g.syncedShas || {})[rel] && (await this.tooBigToUpload(rel, st))) {
+            big.set(rel, st.size);
             return;
           }
           const l = await gate.run(st && st.size, async () => {
@@ -7043,7 +7091,15 @@ class VaultLockPlugin extends Plugin {
       const toDeleteLocal = [];
       const unchangedP = [];
       const all = new Set([...local.keys(), ...remote.keys(), ...Object.keys(base)]);
+      // 2.1.16: files changed here that are too large now: GitHub keeps the copy it has
+      for (const [p, l] of local) {
+        const b = bget(p);
+        if ((b && b.l === l) || remote.get(p) === l) continue; // nothing to upload
+        const st1 = await this.fsx.stat(p);
+        if (await this.tooBigToUpload(p, st1)) big.set(p, st1.size);
+      }
       for (const p of all) {
+        if (big.has(p)) { const b0 = bget(p); if (b0) newBase[p] = b0; continue; }
         if (ignoredSet.has(p) || pending.has(p)) { const b0 = bget(p); if (b0) newBase[p] = b0; continue; } // not writable here / left alone
         const Lsha = local.get(p);
         const Rsha = remote.get(p);
@@ -7258,7 +7314,28 @@ class VaultLockPlugin extends Plugin {
           const path = await this.remoteName(rel);
           let entry;
           if (data.length > INLINE_MAX) {
-            const b = await this.ghOk('POST', `${R}/git/blobs`, { content: toB64(data), encoding: 'base64' });
+            let b;
+            try {
+              b = await this.ghOk('POST', `${R}/git/blobs`, { content: toB64(data), encoding: 'base64' });
+            } catch (err) {
+              if (!tooLargeForGitHub(err)) {
+                err.message += ` (uploading ${rel})`;
+                throw err;
+              }
+              // 2.1.16: GitHub refused only this file: the rest goes on
+              const st1 = await this.fsx.stat(rel);
+              const sz = st1 ? st1.size : data.length;
+              if (!this.bigRefused) this.bigRefused = new Map();
+              this.bigRefused.set(rel, sz);
+              big.set(rel, sz);
+              this.log(`GitHub refused ${rel} (${sizeText(sz)}): ${err.message}`);
+              const b0 = bget(rel);
+              const rs = remote.get(rel);
+              // GitHub's copy has already been taken into account (conflict copy, merge): only the upload is missing
+              if (rs && !heal.has(rel)) newBase[rel] = { l: b0 ? b0.l : '', r: rs, e: true };
+              else if (b0) newBase[rel] = b0;
+              return;
+            }
             entry = { path, mode: '100644', type: 'blob', sha: b.sha };
           } else {
             entry = { path, mode: '100644', type: 'blob', content: fromUtf8(data) }; // encrypted: plain ASCII
@@ -7280,6 +7357,22 @@ class VaultLockPlugin extends Plugin {
           }
           if (um) newIdx.set(x.rel, { m: um, h: x.l.slice(0, IDX_HLEN), c: cOf(x.rel, um, oldIdx.get(x.rel)) });
           if (size >= BATCH_BYTES || batch.length >= BATCH_ENTRIES) await flush();
+        }
+      }
+      // 2.1.16: a file renamed or moved here and now too large to upload: its old copy on GitHub is not deleted
+      if (big.size) {
+        const lastName = (p) => p.slice(p.lastIndexOf('/') + 1).toLowerCase();
+        const fresh = [...big].filter(([p]) => !remoteAll.has(p));
+        const names = new Set(fresh.map(([p]) => lastName(p)));
+        const sizes = new Set(fresh.map(([, n]) => n));
+        for (const p of toDeleteRemote.slice()) {
+          const c = oldCache[p];
+          if (forcedDel.includes(p) || !(names.has(lastName(p)) || (c && sizes.has(c.s)))) continue;
+          toDeleteRemote.splice(toDeleteRemote.indexOf(p), 1);
+          const b0 = bget(p);
+          if (b0) newBase[p] = b0;
+          if (c) newCache[p] = c;
+          this.log(`kept on GitHub: ${p} (it seems to be here under another name, and that one is too large to upload)`);
         }
       }
       // The file list after this sync: every file on GitHub, also the ones this device does not sync
@@ -7367,6 +7460,7 @@ class VaultLockPlugin extends Plugin {
       g.syncedShas = newBase;
       g.lastCommit = newHead;
       g.lastSync = new Date().toISOString();
+      this.reportTooBig(big);
       for (const p of onlyPend) {
         if (listHas(g.onlyOnDone, p)) continue;
         g.onlyOnDone = [...(g.onlyOnDone || []), p];
@@ -7413,6 +7507,7 @@ class VaultLockPlugin extends Plugin {
         merged: mergedNotes.length,
         damaged: damagedL.length,
         restored,
+        tooBig: big.size,
       };
     } finally {
       if (viewSnap && viewSnap.length) {
@@ -7623,7 +7718,8 @@ class VaultLockPlugin extends Plugin {
   syncSummary(r) {
     return `GitHub: ↑${r.uploaded} uploaded, ↓${r.downloaded} downloaded, ${r.deletedRemote + r.deletedLocal} deleted` +
       (r.merged ? `, ${r.merged} merged (changed on two devices)` : '') +
-      (r.conflicts ? `, ${r.conflicts} conflict(s)` : '') + (r.restored ? `, ${r.restored} damaged note(s) restored` : '') + '.';
+      (r.conflicts ? `, ${r.conflicts} conflict(s)` : '') + (r.restored ? `, ${r.restored} damaged note(s) restored` : '') +
+      (r.tooBig ? `, ${r.tooBig} too large (not uploaded)` : '') + '.';
   }
 
   async cloneFromGitHub(f) {
@@ -11298,6 +11394,20 @@ class VaultLockSettingTab extends PluginSettingTab {
       this.sub(c, 'Sync now');
       this.row(c, 'Apply now', 'Same as the 🔄 button in the sidebar. ' + (g.lastSync ? 'Last sync: ' + new Date(g.lastSync).toLocaleString() + '.' : 'Not synced yet.'))
         .addButton((b) => b.setButtonText('Sync').onClick(async () => { await this.here(() => p.syncNowWithNotice()); this.display(); }));
+
+      const hb = g.heldBig || [];
+      this.minutes(
+        c,
+        'Largest file to upload (MB)',
+        'Larger files are not uploaded from this device: they stay here, you are told which ones, and everything else is synced. GitHub refuses very large uploads, ' +
+          `and an encrypted file takes about 1.8 times its size when it is sent. Default: ${MAX_UPLOAD_MB}. 0 = no limit (what GitHub refuses is skipped).` +
+          (hb.length ? ` Not uploaded now: ${hb.slice(0, 10).map((x) => `${x.p} (${sizeText(x.s)})`).join(', ')}${hb.length > 10 ? '…' : ''}.` : ''),
+        () => s.maxUploadMB,
+        (n) => {
+          if (n !== s.maxUploadMB) { p.bigRefused = null; p.changeSeq++; } // the next sync looks at them again
+          s.maxUploadMB = n;
+        }
+      );
 
       this.sub(c, 'Conflicts');
       this.row(

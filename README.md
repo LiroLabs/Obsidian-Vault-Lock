@@ -1,6 +1,12 @@
-# Vault Lock 2.1.15 — installation and usage
+# Vault Lock 2.1.16 — installation and usage
 
 *by LiroLabs*
+
+## What's new in 2.1.16
+
+- **A file too large for GitHub no longer stops the sync.** Until now one large video was enough to end it with "GitHub 422: Sorry, your input was too large to process", without saying which file it was. Now files over a limit (**Largest file to upload (MB)**, 25 by default, in *Sync with GitHub*) are left out before uploading, a notice names them with their size, and the rest is synced. If GitHub refuses a smaller one, only that file is skipped.
+- **Leaving a file out never deletes it:** it stays on this device, and if GitHub had an earlier copy, that copy stays there, also when the file was renamed.
+- Other upload errors now say which file failed.
 
 ## What's new in 2.1.15
 
@@ -337,6 +343,7 @@ Everything is off by default: notes are normal `.md` files, like in Obsidian, an
 - **Automatic sync — Sync after X minutes of inactivity:** uploads your changes after that much inactivity (window unfocused or idle; on the iPhone, when you come back to the app after that time). Once per period of inactivity and **only if something changed**: an unchanged vault creates no commit and does not even contact GitHub. 0 = off; **minimum 10 minutes**. Independent of the encryption time.
   - About GitHub's limits: a sync with changes takes about 3 write requests (the notes go in batches of up to 300 per request) and one without changes creates no commit. Even every 10 minutes it is far below what GitHub allows (80 content-creating requests per minute and 500 per hour). The minimum is there to keep the history short.
 - **Sync now — Apply now:** the same as the 🔄 button.
+- **Largest file to upload (MB)** (2.1.16): larger files stay on this device and are not uploaded; the setting lists them. Default 25; 0 = no limit (what GitHub refuses is skipped). Each device has its own limit.
 - **Conflicts — Conflict resolution** (2.1.6): *Automatically merge* (default) combines the changes made on two devices when they are in different parts of a note; *Create conflict file* always keeps your version and saves GitHub's as "(conflict …)". Only Markdown notes are merged.
 - **Conflicts — Fields that never cause a conflict** (2.1.6): front matter fields such as `updated` or `hash` that Linter and similar plugins rewrite on each device. When the two copies of a note differ only in them, the GitHub copy is kept and no "(conflict …)" copy is made. Default: `updated, hash, modified, date modified`; empty = every difference is a conflict. **Remove identical conflict copies** is also here.
 - With sync on, Obsidian asks for the password on opening even if nothing is encrypted locally, because the GitHub token is stored encrypted with it (unless *Remember the password* is on).
